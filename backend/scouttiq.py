@@ -151,6 +151,15 @@ def regime_bucket(m5) -> str:
     return "stress" if m5 <= -0.05 else ("weak" if m5 <= -0.01 else "calm")
 
 
+def price_bucket(px) -> str:
+    """Flag-price buckets for reporting only: under $10, $10-30, over $30."""
+    try:
+        px = float(px)
+    except Exception:
+        return "unknown"
+    return "under_10" if px < 10 else ("10_to_30" if px <= 30 else "over_30")
+
+
 def full_cycle(base_rows, prices, decile=DECILE, split_guard=SPLIT_GUARD, min_frac=MIN_VALID_FRAC):
     """Same rule as flags(), but also returns what Version B needs: the c1 cutoff and the r5 of each name.
 
@@ -1265,8 +1274,8 @@ def flag_category(r: dict) -> str:
     w = str(r.get("why_not") or "")
     if w.startswith("repeat"):
         return "repeat"                      # the spec does not count a repeat flag within 5 sessions
-    if w in ("max_new_per_day", "max_positions"):
-        return "skipped_cap"
+    if w in ("max_new_per_day", "max_positions") or w.startswith("max_positions"):
+        return "skipped_cap"                 # the daily cap, the scoutTiq position cap, or the account-wide cap (max_positions_reached)
     if w == "shadow":
         return "shadow"
     return "skipped_other"
@@ -1397,6 +1406,37 @@ def format_regime(summary: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def summarize_price(rows: list[dict]) -> list[dict]:
+    """Counted flags (taken + skipped, never repeats) split by flag price. Reporting only."""
+    import statistics
+    order = {"under_10": 0, "10_to_30": 1, "over_30": 2, "unknown": 3}
+    groups: dict = {}
+    for r in rows:
+        if r["category"] in ("repeat", "shadow"):
+            continue
+        groups.setdefault((price_bucket(r.get("flag_price")), r["horizon"]), []).append(r)
+    out = []
+    for (b, h), rs in sorted(groups.items(), key=lambda kv: (kv[0][1], order.get(kv[0][0], 9))):
+        nets = [x["net"] for x in rs]
+        ex = [x["excess"] for x in rs if x["excess"] is not None]
+        out.append({"bucket": b, "horizon": h, "n": len(rs), "days": len({x["date"] for x in rs}), "mean_net": sum(nets) / len(nets),
+                    "median_net": statistics.median(nets), "hit": sum(1 for v in nets if v > 0) / len(nets),
+                    "n_excess": len(ex), "mean_excess": (sum(ex) / len(ex)) if ex else None})
+    return out
+
+
+def format_price(summary: list[dict]) -> str:
+    if not summary:
+        return ""
+    lines = ["", "by flag price (under_10: below $10; 10_to_30: $10-$30; over_30: above $30)",
+             "hold price        flags  days   mean_net  median   hit   excess_vs_universe(n)"]
+    for g in summary:
+        ex = "   n/a" if g["mean_excess"] is None else "%+6.2f%% (%d)" % (100 * g["mean_excess"], g["n_excess"])
+        lines.append("%2dd  %-10s %5d %5d  %+7.2f%% %+7.2f%% %4.0f%%   %s" % (
+            g["horizon"], g["bucket"], g["n"], g["days"], 100 * g["mean_net"], 100 * g["median_net"], 100 * g["hit"], ex))
+    return "\n".join(lines)
+
+
 def format_outcomes(summary: list[dict], dropped: int = 0) -> str:
     if not summary:
         return "no completed outcomes yet (a flag needs its 5th session to finish first)"
@@ -1445,7 +1485,7 @@ def write_outcomes() -> str:
         for r in rows:
             f.write(json.dumps(r) + "\n")
     os.replace(tmp, p)
-    text = format_outcomes(summary, dropped) + format_regime(summarize_regime(rows))
+    text = format_outcomes(summary, dropped) + format_regime(summarize_regime(rows)) + format_price(summarize_price(rows))
     logger.info("SCOUTTIQ outcomes (%d scored rows):\n%s", len(rows), text)
     return text
 

@@ -460,9 +460,35 @@ def test_regime(sq):
     check("regime text prints", "stress" in sq.format_regime(sq.summarize_regime(out)) and sq.format_regime([]) == "")
 
 
+def test_price(sq):
+    check("account-wide position cap counts as skipped_cap", sq.flag_category({"why_not": "max_positions_reached"}) == "skipped_cap" and
+          sq.flag_category({"why_not": "max_positions"}) == "skipped_cap" and sq.flag_category({"why_not": "max_new_per_day"}) == "skipped_cap")
+    check("other refusals stay skipped_other", sq.flag_category({"why_not": "already_held"}) == "skipped_other" and
+          sq.flag_category({"why_not": "qty_lt_1"}) == "skipped_other" and sq.flag_category({"why_not": "cash_reserve_floor_hit"}) == "skipped_other")
+    check("price buckets", [sq.price_bucket(x) for x in (4.99, 9.99, 10.0, 30.0, 30.01, 250, None, "x")] ==
+          ["under_10", "under_10", "10_to_30", "10_to_30", "over_30", "over_30", "unknown", "unknown"])
+    sessions = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-09", "2026-11-10"]
+    fr = [{"symbol": "LOW", "date": "2026-11-02", "flag_price": 5.0, "taken": True, "version": "A"},
+          {"symbol": "MID", "date": "2026-11-02", "flag_price": 20.0, "taken": False, "why_not": "max_new_per_day", "version": "A"},
+          {"symbol": "HIGH", "date": "2026-11-02", "flag_price": 100.0, "taken": True, "version": "A"},
+          {"symbol": "REP", "date": "2026-11-02", "flag_price": 5.0, "taken": False, "why_not": "repeat_within_5_sessions", "version": "A"}]
+    bars = {s_: {d: p_ for d in sessions} for s_, p_ in (("LOW", 5.0), ("MID", 20.0), ("HIGH", 100.0), ("REP", 5.0))}
+    bars["LOW"]["2026-11-09"] = 4.0
+    bars["MID"]["2026-11-09"] = 20.0
+    bars["HIGH"]["2026-11-09"] = 105.0
+    bars["REP"]["2026-11-09"] = 1.0
+    out, _ = sq.score_rows(fr, bars, sessions, [], "2026-11-10", horizons=(5,))
+    sm = {x["bucket"]: x for x in sq.summarize_price(out)}
+    check("price summary has the three counted buckets and drops repeats", set(sm) == {"under_10", "10_to_30", "over_30"} and sm["under_10"]["n"] == 1, str(sm))
+    check("price summary means are right", sm["under_10"]["mean_net"] < -0.19 and abs(sm["10_to_30"]["mean_net"] + 0.003) < 1e-6 and sm["over_30"]["mean_net"] > 0.04, str(sm))
+    txt = sq.format_price(sq.summarize_price(out))
+    check("price text prints", "under_10" in txt and "over_30" in txt and sq.format_price([]) == "")
+    check("full outcomes text carries the regime and price blocks", "by flag price" in (sq.format_outcomes(sq.summarize_outcomes(out)) + sq.format_regime(sq.summarize_regime(out)) + txt))
+
+
 def run() -> int:
     from backend import scouttiq as sq
-    for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_guard_and_flow):
+    for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_price, test_guard_and_flow):
         try:
             fn(sq)
         except Exception as exc:

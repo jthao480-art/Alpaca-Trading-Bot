@@ -258,6 +258,16 @@ def main() -> None:
     buckets: dict = {}
     for f in flags:
         buckets.setdefault(sq.regime_bucket((f.get("reg") or {}).get("m5")), []).append(f)
+    pb: dict = {}
+    for f in flags:
+        pb.setdefault(sq.price_bucket(f.get("flag_price")), []).append(f)
+    for b in ("under_10", "10_to_30", "over_30"):
+        sub = pb.get(b) or []
+        if len(sub) < 12:
+            print("\n--- flag price %s: %d flags, too few for a table (needs 12) ---" % (b, len(sub)))
+            continue
+        print("\n################ flag price: %s (%d flags) ################" % (b, len(sub)))
+        print(format_study(run_study(sub, ohlc, cal, universe, last_complete, sq.session_offset)))
     if len([b for b in buckets if b != "untagged"]) >= 1:
         for b in ("stress", "weak", "calm", "untagged"):
             sub = buckets.get(b) or []
