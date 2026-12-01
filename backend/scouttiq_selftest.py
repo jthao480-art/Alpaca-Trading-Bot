@@ -488,6 +488,20 @@ def test_price(sq):
 
 def run() -> int:
     from backend import scouttiq as sq
+    # The checks assume the code defaults (hold 5, no shorts, ...). A bot container sets its own SCOUTTIQ_* variables (hold 7,
+    # shorts allowed, ...), which would make correct code "fail". Run on a clean slate and put the container's values back after.
+    saved_env = {k: v for k, v in os.environ.items() if k.startswith("SCOUTTIQ_")}
+    for k in saved_env:
+        del os.environ[k]
+    try:
+        return _run_all(sq)
+    finally:
+        for k in [k for k in os.environ if k.startswith("SCOUTTIQ_")]:
+            del os.environ[k]
+        os.environ.update(saved_env)
+
+
+def _run_all(sq) -> int:
     for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_price, test_guard_and_flow):
         try:
             fn(sq)
