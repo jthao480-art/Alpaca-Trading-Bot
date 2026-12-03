@@ -1193,7 +1193,7 @@ def test_artemis_base(sq):
     # maybe_build gating (the build itself is replaced by a counter)
     calls = {"n": 0}
     real = ab.build_sync
-    ab.build_sync = lambda base_date, now_et=None: (calls.__setitem__("n", calls["n"] + 1) or "no base")
+    ab.build_sync = lambda base_date, now_et=None, eod_only=False: (calls.__setitem__("n", calls["n"] + 1) or "no base")
     ss = sessions_for_need()
     at = datetime(2026, 12, 2, 9, 40, tzinfo=sq.ET)
     sq._guard_log = lambda *a, **k: None
@@ -1318,6 +1318,33 @@ def test_artemis_build(sq):
         from datetime import date as _d
         res = sc.compute_cycle(b, {r["t"]: r["l"] for r in b["rows"]}, _d(2026, 12, 2), 500.0)
         check("the scan accepts the self-built base", res["status"] == "ok" and res["n_valid"] == 220, str(res["status"]))
+        # the end-of-day flags come out of the same run when FORMULA lists artemis / beacon
+        from backend import artemis as art
+        sp = art.FEED_PATH()
+        sp.unlink(missing_ok=True)
+        check("build_sync: no FORMULA -> no end-of-day flags stored", "end-of-day" not in msg and base_date not in art.load_store()["days"])
+        os.environ["FORMULA"] = "artemis+beacon"
+        msg2 = ab.build_sync(base_date, datetime(2026, 12, 1, 20, 0, tzinfo=sq.ET))
+        day = art.load_store()["days"].get(base_date)
+        check("build_sync: FORMULA=artemis+beacon -> the formation date's flags are stored, source self, Beacon = Artemis",
+              day is not None and day["source"] == "self" and day["artemis"] == day["beacon"] and day["extra_on"] is False, str(day))
+        check("build_sync: the end-of-day result is in the message and the summary file", "end-of-day flags: artemis %d" % len(day["artemis"]) in msg2
+              and sq._read_json(ab.INFO_PATH(), {}).get("eod", {}).get("date") == base_date, msg2)
+        check("build_sync: the flags are not empty with this data (L2 names)", len(day["artemis"]) > 0, str(len(day["artemis"])))
+        logp = sq.data_dir() / "artemis_eod_log.jsonl"
+        rec = json.loads(logp.read_text().strip().splitlines()[-1])
+        check("build_sync: a log line with the rule that listed each name", rec["date"] == base_date and set(rec["members"]) == set(day["artemis"]), str(list(rec)[:6]))
+        ab.get_sv = lambda d, client: {nm: (30000.0 + 1000.0 * (i % 17), 100000.0) for i, nm in enumerate(names)} if d != base_date else None
+        sp.unlink(missing_ok=True)
+        msg3 = ab.build_sync(base_date, datetime(2026, 12, 1, 22, 30, tzinfo=sq.ET))
+        check("build_sync: FINRA file for the formation date missing -> base built, no flags, says so",
+              "FINRA file for %s is missing" % base_date in msg3 and base_date not in art.load_store()["days"], msg3)
+        check("build_sync: eod_only waits while that file is missing", ab.build_sync(base_date, datetime(2026, 12, 1, 22, 30, tzinfo=sq.ET), True).startswith("waiting"))
+        ab.get_sv = lambda d, client: {nm: (30000.0 + 1000.0 * (i % 17), 100000.0) for i, nm in enumerate(names)}
+        art.merge_days({base_date: {"artemis": ["ZZZ"], "beacon": ["ZZZ"], "extra_on": None, "source": "site"}})
+        ab.build_sync(base_date, datetime(2026, 12, 1, 20, 0, tzinfo=sq.ET))
+        check("build_sync: a day another source stored is never overwritten", art.load_store()["days"][base_date]["artemis"] == ["ZZZ"])
+        os.environ.pop("FORMULA", None)
         # failure messages instead of a crash
         sq.fetch_calendar_sync = lambda a, b: []
         check("build_sync: calendar unavailable -> a message, not a crash", ab.build_sync(base_date, datetime(2026, 12, 1, 20, 0, tzinfo=sq.ET)) == "calendar unavailable")
@@ -1338,6 +1365,207 @@ def test_artemis_build(sq):
         else:
             sys.modules["backend.config"] = oldcfg
         os.environ.pop("ARTEMIS_BASE_NAMES", None)
+
+
+def test_artemis_eod(sq):
+    """compute_eod against an independent oracle, the store, the entry guard, the gating, and the nightly-only wiring."""
+    import types
+    from datetime import date
+    from backend import artemis as art
+    from backend import artemis_base as ab
+    if ab.np is None:
+        return
+    np = ab.np
+    n = 120
+    t = "2026-12-01"
+    cal = sq.weekday_sessions(date(2025, 6, 1), date(2027, 1, 31))
+    tick = ["N%03d" % i for i in range(n)]
+    def pos(mult, i):                                          # a permutation of 0..n-1 (the multiplier is coprime with 120)
+        return (i * mult) % n
+    def cands_for(shift5=0.0, up1=0.0):
+        out = []
+        for i in range(n):
+            l = 100.0
+            r5 = -0.30 + 0.003 * pos(1, i) + shift5               # position = i
+            r21 = -0.40 + 0.003 * pos(13, i)
+            r1 = (up1 if up1 else -0.01)
+            out.append(dict(t=tick[i], l=l, c1=l / (1 + r1), c5=l / (1 + r5), c21=l / (1 + r21)))
+        return out
+    sv = {}
+    for d in cal:
+        if "2026-11-24" <= d <= t:
+            sv[d] = {tick[i]: (30000.0 + 100.0 * pos(7, i), 100000.0) for i in range(n)}
+    sv = dict(sorted(sv.items())[-5:])
+    accr = {tick[i]: [("2026-10-01", pos(11, i) / 1000.0)] for i in range(n)}
+    ne8k = {tick[i]: (["2026-09-01"] if i % 3 == 0 else []) for i in range(n)}      # every third name had an 8-K in the window
+    spy_dates = [d for d in cal if d <= t][-300:]
+    def spy_for(drop):
+        cl = [100.0] * len(spy_dates)
+        cl[-1] = 100.0 - drop
+        cl[-100] = 100.0
+        return spy_dates, cl
+    win = ab.quiet_window(cal, t)
+    # independent oracle: ranks by sorting, cut at rank <= 20
+    def rk_pct(vals):                                          # rank/(n-1)*100 rounded, 0 = lowest (all finite, no ties here)
+        order = sorted(range(len(vals)), key=lambda k: vals[k])
+        out = [0.0] * len(vals)
+        for r, k in enumerate(order):
+            out[k] = round(r / (len(vals) - 1) * 100)
+        return out
+    def oracle(cands, ws, dd_on):
+        r5 = [c["l"] / c["c5"] - 1 for c in cands]; r21 = [c["l"] / c["c21"] - 1 for c in cands]
+        s5 = [sum(sv[d][c["t"]][0] for d in sv) / sum(sv[d][c["t"]][1] for d in sv) for c in cands]
+        a = [accr[c["t"]][0][1] for c in cands]
+        order = sorted(range(n), key=lambda k: a[k]); ra = [0.0] * n
+        for r, k in enumerate(order):
+            ra[k] = (r + 1) / n * 100                             # the research accruals rank: pandas pct rank * 100
+        r5k, r21k, s5k = rk_pct(r5), rk_pct(r21), rk_pct(s5)
+        quiet = [not (i % 3 == 0) for i in range(n)]
+        L1 = {i for i in range(n) if ws and r5k[i] <= 20 and s5k[i] <= 20}
+        L2 = {i for i in range(n) if s5k[i] <= 20 and ra[i] <= 20}
+        Q21 = {i for i in range(n) if dd_on and quiet[i] and r21k[i] <= 20}
+        return L1, L2, Q21
+    for label, shift5, up1, drop in (("weak market (median 5-day return), SPY -15%", 0.0, 0.0, 15.0),
+                                     ("weak market by down-share only, SPY flat", 0.5, 0.0, 0.0),
+                                     ("strong market, SPY -15%", 0.5, 0.02, 15.0)):
+        cands = cands_for(shift5, up1)
+        res = ab.compute_eod(t, cands, sv, accr, ne8k, spy_for(drop), win)
+        ws_exp = (shift5 == 0.0) or (shift5 == 0.5 and up1 == 0.0)
+        dd_exp = drop >= 10.0
+        L1, L2, Q21 = oracle(cands, ws_exp, dd_exp)
+        got = {int(k[1:]): v for k, v in res["members"].items()}
+        want = {}
+        for nm, st_ in (("L1", L1), ("L2", L2), ("Q21", Q21)):
+            for i in st_:
+                want.setdefault(i, []).append(nm)
+        check("compute_eod [%s]: flags and members equal the oracle (%d names)" % (label, len(want)), got == want, "%s vs %s" % (sorted(got.items())[:4], sorted(want.items())[:4]))
+        check("compute_eod [%s]: ws %s, SPY drawdown %s" % (label, ws_exp, dd_exp), res["ws"] == ws_exp and res["dd_on"] == dd_exp, str((res["ws"], res["dd_on"], res["spy_dd"])))
+        check("compute_eod [%s]: Beacon list = Artemis list, sorted" % label, res["beacon"] == res["artemis"] == sorted(res["artemis"]))
+    cands = cands_for(0.0)
+    res = ab.compute_eod(t, cands, sv, accr, ne8k, spy_for(15.0), win)
+    check("compute_eod: Q21 needs a quiet name (no 8-K in the window): none of the third-of-names with an 8-K carries Q21",
+          all("Q21" not in m for k, m in res["members"].items() if int(k[1:]) % 3 == 0))
+    check("compute_eod: an 8-K just outside the 126-session window does not count",
+          ab.compute_eod(t, cands, sv, accr, {tick[i]: ["2024-01-01"] for i in range(n)}, spy_for(15.0), win)["n_Q21"] > res["n_Q21"])
+    check("compute_eod: an accruals filing made ON the formation date is not used (strictly before)",
+          ab.compute_eod(t, cands, sv, {tick[i]: [(t, 0.0)] for i in range(n)}, ne8k, spy_for(15.0), win)["n_accr_ranked"] == 0)
+    check("compute_eod: an accruals filing more than 140 days old is not used",
+          ab.compute_eod(t, cands, sv, {tick[i]: [("2026-06-01", 0.0)] for i in range(n)}, ne8k, spy_for(15.0), win)["n_accr_ranked"] == 0)
+    stale_cl = spy_for(15.0)[1][:-1]
+    stale_cl[-1] = 85.0                                         # a deep drawdown, but as of the day BEFORE t
+    check("compute_eod: SPY series that does not end on t -> market state off", not ab.compute_eod(t, cands, sv, accr, ne8k, (spy_dates[:-1], stale_cl), win)["dd_on"])
+    check("compute_eod: SPY with fewer than 252 closes -> off", not ab.compute_eod(t, cands, sv, accr, ne8k, (spy_dates[-200:], spy_for(15.0)[1][-200:]), win)["dd_on"])
+    few = ab.compute_eod(t, cands[:40], sv, accr, ne8k, spy_for(15.0), win)
+    check("compute_eod: 40 names (50 or fewer) -> no ranks, no flags", few["artemis"] == [] and few["n_short_ranked"] == 0)
+    check("compute_eod: fewer than 3 short-volume days -> no short-volume ranks, so no L1 / L2",
+          ab.compute_eod(t, cands, dict(list(sv.items())[-2:]), accr, ne8k, spy_for(15.0), win)["n_L2"] == 0)
+    bad = [dict(c) for c in cands]
+    bad[0]["c5"] = None; bad[1]["l"] = float("nan"); bad[2]["c21"] = 0.0
+    r_bad = ab.compute_eod(t, bad, sv, accr, ne8k, spy_for(15.0), win)
+    check("compute_eod: missing or bad prices drop that name from that rank only, never a crash", r_bad["n_names"] == n - 1)
+    # -- the store
+    tmp = tempfile.mkdtemp()
+    os.environ["DATA_DIR"] = tmp
+    sq.data_dir = lambda: __import__("pathlib").Path(tmp)
+    sq._STATE_CACHE.update(mtime=None, path=None, data=None)
+    r = {"date": t, "artemis": ["AAA", "BBB"], "beacon": ["AAA", "BBB"]}
+    check("store_eod: stores a new day", ab.store_eod(r) == "stored" and art.load_store()["days"][t]["source"] == "self")
+    check("store_eod: the same list again -> unchanged", ab.store_eod(r) == "unchanged")
+    art.merge_days({"2026-11-30": {"artemis": ["X"], "beacon": ["X"], "extra_on": None, "source": "site"}})
+    check("store_eod: a day from another source is kept", "kept" in ab.store_eod({"date": "2026-11-30", "artemis": ["Y"], "beacon": ["Y"]}) and art.load_store()["days"]["2026-11-30"]["artemis"] == ["X"])
+    os.environ["ARTEMIS_SANITY_MAX"] = "3"
+    check("store_eod: more flags than ARTEMIS_SANITY_MAX -> not stored", "not stored" in ab.store_eod({"date": "2026-11-27", "artemis": list("ABCD"), "beacon": list("ABCD")}) and "2026-11-27" not in art.load_store()["days"])
+    os.environ.pop("ARTEMIS_SANITY_MAX", None)
+    # -- the entry-window guard and the gating
+    at = lambda h, m, d=2026, mo=12, dd=2: datetime(d, mo, dd, h, m, tzinfo=sq.ET)
+    check("eod_in_time: default limit 11:30 ET", ab.eod_in_time(at(9, 40)) and ab.eod_in_time(at(11, 29)) and not ab.eod_in_time(at(11, 30)))
+    os.environ["ARTEMIS_EOD_ENTRY_UNTIL"] = "off"
+    check("eod_in_time: 'off' removes the limit", ab.eod_in_time(at(15, 0)))
+    os.environ["ARTEMIS_EOD_ENTRY_UNTIL"] = "10:00"
+    check("eod_in_time: a custom limit", ab.eod_in_time(at(9, 59)) and not ab.eod_in_time(at(10, 0)))
+    os.environ["ARTEMIS_EOD_ENTRY_UNTIL"] = "garbage"
+    check("eod_in_time: a bad value falls back to 11:30", ab.eod_in_time(at(11, 0)) and not ab.eod_in_time(at(12, 0)))
+    os.environ.pop("ARTEMIS_EOD_ENTRY_UNTIL", None)
+    os.environ.pop("FORMULA", None)
+    check("nightly_active: no FORMULA -> False", not ab.nightly_active())
+    os.environ["FORMULA"] = "artemis_id+beacon_id"
+    check("nightly_active: intraday only -> False", not ab.nightly_active())
+    os.environ["FORMULA"] = "ares+beacon"
+    check("nightly_active: beacon -> True", ab.nightly_active())
+    os.environ["FORMULA"] = "artemis:shadow"
+    check("nightly_active: shadow counts", ab.nightly_active())
+    check("eod_due: flags missing, evening -> due", ab.eod_due("2026-12-02", at(20, 0)))
+    check("eod_due: flags missing, next morning before the limit -> due", ab.eod_due(t, at(9, 40)) is False and ab.eod_due("2026-12-02", at(9, 40)))
+    check("eod_due: flags missing, after the entry window -> not due", not ab.eod_due("2026-12-02", at(13, 0)))
+    check("eod_due: flags already stored -> not due", not ab.eod_due(t, at(20, 0)))
+    os.environ["FORMULA"] = "ares"
+    check("eod_due: FORMULA without artemis / beacon -> never", not ab.eod_due("2026-12-02", at(20, 0)))
+    # maybe_build with the base held but flags missing: builds in eod_only mode
+    from backend import artemis_scan as sc
+    seen = []
+    real = ab.build_sync
+    ab.build_sync = lambda base_date, now_et=None, eod_only=False: (seen.append((base_date, eod_only)) or "waiting: test")
+    sq._guard_log = lambda *a, **k: None
+    ss = sessions_for_need()
+    os.environ["FORMULA"] = "artemis"
+    os.environ["ARTEMIS_BASE_DELAY_MAX_MIN"] = "0"
+    async def go():
+        sc.BASE_PATH().unlink(missing_ok=True)
+        sc.store_base(_scan_base(base_date="2026-12-02"))
+        ab._RUN.update(running=False, last_try=0.0, delay_for="", not_before=0.0)
+        await ab.maybe_build("2026-12-02", at(20, 0), ss)
+        check("maybe_build: base held, flags missing -> one eod_only build", seen == [("2026-12-02", True)], str(seen))
+        ab._RUN["last_try"] = 0.0
+        art.merge_days({"2026-12-02": {"artemis": [], "beacon": [], "extra_on": False, "source": "self"}})
+        await ab.maybe_build("2026-12-02", at(20, 5), ss)
+        check("maybe_build: base and flags both held -> nothing", len(seen) == 1)
+    asyncio.run(go())
+    ab.build_sync = real
+    os.environ.pop("ARTEMIS_BASE_DELAY_MAX_MIN", None)
+    # -- run_pass: nightly-only FORMULA starts the build, a late self day is not bought, an on-time one is
+    ex = types.ModuleType("backend.execution")
+    buys = []
+    async def place_market_buy(sym, qty, *a, **k):
+        buys.append(sym)
+        return "oid-" + sym, 20.0
+    async def get_latest_price(sym):
+        return 20.0
+    async def _buy_risk_check(sym, qty, px):
+        return True, "ok", float(qty)
+    async def _get_open_positions():
+        return []
+    ex.place_market_buy, ex.get_latest_price, ex._buy_risk_check, ex._get_open_positions = place_market_buy, get_latest_price, _buy_risk_check, _get_open_positions
+    led = types.ModuleType("backend.services.trade_ledger_service")
+    led.load_ledger = lambda: {}
+    led.add_entry = lambda ledger, **k: None
+    bot = types.ModuleType("backend.botv3")
+    bot.save_ledger = lambda l: None
+    for name, mod in (("backend.execution", ex), ("backend.services.trade_ledger_service", led), ("backend.botv3", bot)):
+        sys.modules[name] = mod
+    sq._today_et = lambda: "2026-12-02"
+    sq._STATE_CACHE.update(mtime=None, path=None, data=None)
+    sessions = sq.weekday_sessions(date(2026, 11, 1), date(2027, 1, 31))
+    builds = []
+    async def fake_mb(today, now_et, sess):
+        builds.append(today)
+    real_mb = ab.maybe_build
+    ab.maybe_build = fake_mb
+    os.environ["FORMULA"] = "artemis"
+    art.merge_days({"2026-12-01": {"artemis": ["S1", "S2"], "beacon": ["S1", "S2"], "extra_on": False, "source": "self"}})
+    async def go2():
+        await art.run_pass("2026-12-02", at(19, 40), sessions)
+        check("run_pass: FORMULA=artemis alone starts the bot's own nightly build (in the evening)", builds == ["2026-12-02"], str(builds))
+        await art.run_pass("2026-12-02", at(12, 0), sessions)
+        check("run_pass: a self-made day is not bought after the entry window", buys == [], str(buys))
+        await art.run_pass("2026-12-02", at(9, 40), sessions)
+        check("run_pass: the same day is bought at the open", sorted(buys) == ["S1", "S2"], str(buys))
+        buys.clear()
+        art.merge_days({"2026-12-02": {"artemis": ["S3"], "beacon": ["S3"], "extra_on": False, "source": ""}})
+        await art.run_pass("2026-12-03", at(13, 0, dd=3), sessions)
+        check("run_pass: a day from the site feed (no 'self' source) is not limited by the guard", buys == ["S3"], str(buys))
+    asyncio.run(go2())
+    ab.maybe_build = real_mb
+    os.environ.pop("FORMULA", None)
 
 
 def sessions_for_need():
@@ -1361,7 +1589,7 @@ def run() -> int:
 
 
 def _run_all(sq) -> int:
-    for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_price, test_guard_and_flow, test_formula, test_artemis_feed, test_artemis_flow, test_artemis_intraday, test_artemis_scan, test_artemis_base, test_artemis_build):
+    for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_price, test_guard_and_flow, test_formula, test_artemis_feed, test_artemis_flow, test_artemis_intraday, test_artemis_scan, test_artemis_base, test_artemis_build, test_artemis_eod):
         try:
             fn(sq)
         except Exception as exc:

@@ -23,6 +23,12 @@ Disclosed differences from the research base (it uses the research engine's clea
   ARTEMIS_BASE_DELAY_MAX_MIN   the build starts a random 0 to N minutes after it is due (default 8), so two bots do not hit the SEC together
   SEC_USER_AGENT        required by the SEC ("Name contact@email"), the same variable the Ares nightly build uses
 
+The same nightly run also makes the END-OF-DAY flags (the `artemis` / `beacon` formulas of FORMULA): once the FINRA file for the session
+is out, it scores that session's close with the same rules (L1, L2, Q21; R21 stays off without 13F) and stores the day in artemis_feed.json
+(source "self"), so the bot buys the names at the next open and sells at the close of ARTEMIS_HOLD_SESSIONS later.
+  ARTEMIS_EOD_ENTRY_UNTIL   latest ET time (default 11:30) at which a self-made day may still be bought; later it is skipped, never chased
+                            ("off" turns the limit off)
+
   python -m backend.artemis_base build [YYYY-MM-DD] | status | selftest
 """
 from __future__ import annotations
@@ -448,15 +454,11 @@ def quiet_window(cal: list[str], next_date: str) -> tuple[str, str]:
     return cal[max(0, i - QUIET_N)], cal[i - 1]
 
 
-def compute_base(base_date: str, next_date: str, cands: list[dict], sv: dict, accr: dict, ne8k: dict, sic3: dict, spy: tuple,
-                 window: tuple[str, str], now_iso: str = "") -> dict:
-    """cands: liquid names in base-file order [{t, l, b5, b21}] (l = close of base_date, b5/b21 = the closes 4 and 20 sessions before it);
-    sv: {iso date: {SYM: (short,total)}} (newest 5 used); accr: {TICKER: [(filed, accruals)]}; ne8k: {TICKER: [dates]}; sic3: {TICKER: int};
-    spy: (dates, closes). Returns a base accepted by artemis_scan.validate_base."""
-    n = len(cands)
-    U = [c["t"].upper() for c in cands]
+def short_ratio(U: list[str], sv: dict):
+    """(5-day short-volume ratio per name, the days used): the newest 5 FINRA days, days with total volume under 50,000 ignored,
+    at least 3 usable days per name."""
     days = sorted((x for x in sv if sv[x] is not None), reverse=True)[:5]
-    s5 = np.full(n, np.nan)
+    s5 = np.full(len(U), np.nan)
     if len(days) >= 3:
         for i, t in enumerate(U):
             sh = to = 0.0
@@ -469,6 +471,17 @@ def compute_base(base_date: str, next_date: str, cands: list[dict], sv: dict, ac
                     c += 1
             if c >= 3 and to > 0:
                 s5[i] = sh / to
+    return s5, days
+
+
+def compute_base(base_date: str, next_date: str, cands: list[dict], sv: dict, accr: dict, ne8k: dict, sic3: dict, spy: tuple,
+                 window: tuple[str, str], now_iso: str = "") -> dict:
+    """cands: liquid names in base-file order [{t, l, b5, b21}] (l = close of base_date, b5/b21 = the closes 4 and 20 sessions before it);
+    sv: {iso date: {SYM: (short,total)}} (newest 5 used); accr: {TICKER: [(filed, accruals)]}; ne8k: {TICKER: [dates]}; sic3: {TICKER: int};
+    spy: (dates, closes). Returns a base accepted by artemis_scan.validate_base."""
+    n = len(cands)
+    U = [c["t"].upper() for c in cands]
+    s5, days = short_ratio(U, sv)
     s5rk = scan.pct_rank(s5)
     ac = np.array([accr_of(accr.get(t), next_date)[0] for t in U], float)
     acrk = pct_avg(ac)
@@ -512,16 +525,132 @@ def select_liquid(bars: dict, base_date: str, tradable: set, t2c: dict, splits, 
             continue
         if (splits is not None and s in splits) or (splits is None and sq.split_heuristic(bs)):
             continue
-        out.append({"t": s, "l": l, "b5": bs[-5][1], "b21": bs[-21][1], "dv20": dv})
+        out.append({"t": s, "l": l, "b5": bs[-5][1], "b21": bs[-21][1], "dv20": dv,
+                    "c1": bs[-2][1], "c5": bs[-6][1] if len(bs) >= 6 else None, "c21": bs[-22][1] if len(bs) >= 22 else None})
     out.sort(key=lambda c: -c["dv20"])
     out = out[:max(1, names)]
     out.sort(key=lambda c: c["t"])
     return out
 
 
+# ───────────────────────────── the end-of-day flags (pure) ─────────────────────────────
+def _ratio(l, c):
+    """l / c - 1 where both are positive and finite, else nan."""
+    out = np.full(len(l), np.nan)
+    for i, (a, b) in enumerate(zip(l, c)):
+        if _fin(a) and a > 0 and _fin(b) and b > 0:
+            out[i] = a / b - 1.0
+    return out
+
+
+def compute_eod(t: str, cands: list[dict], sv: dict, accr: dict, ne8k: dict, spy: tuple, window: tuple[str, str]) -> dict:
+    """The research end-of-day rules for the session t, scored on t's close (the bot buys at the next open).
+    cands: liquid names [{t, l, c1, c5, c21}] where l is the close of t and c1/c5/c21 the closes 1, 5 and 21 sessions earlier;
+    sv: {iso date: {SYM: (short,total)}} including t; accr: {TICKER: [(filed, accruals)]}; ne8k: {TICKER: [dates]};
+    spy: (dates, closes); window: quiet_window(cal, t).
+      L1  = 5-day return rank <= 20 & 5-day short-volume ratio rank <= 20 & weak market (WS)
+      L2  = short-volume ratio rank <= 20 & accruals rank <= 20 (latest filing strictly before t, at most 140 days old)
+      Q21 = 21-day return rank <= 20 & SPY at least 10% under its 252-day high & no non-earnings 8-K in the last 126 sessions
+      ARTEMIS = L1 | L2 | Q21;  BEACON = ARTEMIS | R21, and R21 (13F holdings) is off, so Beacon equals Artemis.
+    Ranks are percentiles, 0 = the lowest value; WS = share of names down on the day >= 0.80 or median 5-day return <= -3%.
+    Rank cut 20 is applied to the same percentile ranks the research engine uses (>50 finite values, else no ranks)."""
+    rows = [c for c in cands if _fin(c.get("l")) and c["l"] > 0]
+    n = len(rows)
+    U = [c["t"].upper() for c in rows]
+    l = np.array([c["l"] for c in rows], float)
+    r1 = _ratio(l, [c.get("c1") for c in rows])
+    r5 = _ratio(l, [c.get("c5") for c in rows])
+    r21 = _ratio(l, [c.get("c21") for c in rows])
+    f1 = np.isfinite(r1)
+    down = float((r1[f1] < 0).mean()) if f1.sum() > 50 else float("nan")
+    f5 = np.isfinite(r5)
+    med5 = float(np.median(r5[f5])) if f5.any() else float("nan")
+    ws = bool((np.isfinite(down) and down >= scan.WS_DOWN) or (np.isfinite(med5) and med5 <= scan.WS_MED5))
+    r5rk, r21rk = scan.pct_rank(r5), scan.pct_rank(r21)
+    s5, days = short_ratio(U, sv)
+    s5rk = scan.pct_rank(s5)
+    ac = np.array([accr_of(accr.get(u), t)[0] for u in U], float)
+    acrk = pct_avg(ac)
+    ds_, cl_ = spy
+    k = bisect.bisect_right(ds_, t) - 1
+    dd = None
+    if k >= 251 and ds_[k] == t:
+        dd = float(cl_[k] / max(cl_[k - 251:k + 1]) - 1.0)
+    dd_on = bool(dd is not None and dd <= scan.DD_CUT)
+    lo, hi = window
+    qt = np.zeros(n, bool)
+    for i, u in enumerate(U):
+        L = ne8k.get(u, [])
+        j = bisect.bisect_left(L, lo)
+        qt[i] = not (j < len(L) and L[j] <= hi)
+    c = lambda x: np.isfinite(x) & (x <= scan.CUT)
+    L1 = c(r5rk) & c(s5rk) & ws
+    L2 = c(s5rk) & c(acrk)
+    Q21 = c(r21rk) & dd_on & qt
+    ART = L1 | L2 | Q21
+    members = {}
+    for i in np.flatnonzero(ART):
+        members[rows[i]["t"]] = [nm for nm, a in (("L1", L1), ("L2", L2), ("Q21", Q21)) if a[i]]
+    art = sorted(members)
+    return dict(date=t, n_names=n, ws=ws, down_share=None if not np.isfinite(down) else round(down, 4),
+                med5=None if not np.isfinite(med5) else round(med5, 5), spy_dd=None if dd is None else round(dd, 5), dd_on=dd_on,
+                sv_days=len(days), n_short_ranked=int(np.isfinite(s5rk).sum()), n_accr_ranked=int(np.isfinite(acrk).sum()),
+                n_L1=int(L1.sum()), n_L2=int(L2.sum()), n_Q21=int(Q21.sum()), artemis=art, beacon=list(art), members=members)
+
+
+def nightly_active() -> bool:
+    """True when FORMULA lists the end-of-day artemis and/or beacon (live or shadow)."""
+    sp = sq.formula_spec()
+    return bool(sp) and any(sp.get(f) in ("on", "shadow") for f in ("artemis", "beacon"))
+
+
+def eod_until() -> Optional[tuple[int, int]]:
+    """ARTEMIS_EOD_ENTRY_UNTIL as (hour, minute), None when switched off."""
+    v = sq._env("ARTEMIS_EOD_ENTRY_UNTIL", "11:30").strip().lower()
+    if v in ("off", "none", "no", "-"):
+        return None
+    try:
+        h, m = v.split(":")[:2]
+        return (int(h), int(m))
+    except Exception:
+        return (11, 30)
+
+
+def eod_in_time(now_et: datetime) -> bool:
+    lim = eod_until()
+    return lim is None or (now_et.hour, now_et.minute) < lim
+
+
+def store_eod(res: dict) -> str:
+    """Put a day in the feed store (artemis_feed.json), never over a day another source wrote. Returns a short note."""
+    from backend import artemis as art
+    sane = art._cap("ARTEMIS_SANITY_MAX", 300)
+    if len(res["beacon"]) > sane:
+        return "%d flags is more than ARTEMIS_SANITY_MAX=%d, day not stored" % (len(res["beacon"]), sane)
+    old = art.load_store()["days"].get(res["date"])
+    if old and old.get("source") != "self":
+        return "day already stored from another source (%s), kept" % (old.get("source") or "?")
+    n, notes = art.merge_days({res["date"]: {"artemis": list(res["artemis"]), "beacon": list(res["beacon"]), "extra_on": False, "source": "self"}})
+    return "stored" if n else ("; ".join(notes) if notes else "unchanged")
+
+
+def log_eod(res: dict) -> None:
+    """One line per formation date in artemis_eod_log.jsonl: the counts and which rule listed each name (for later outcome checks)."""
+    try:
+        p = sq.data_dir() / "artemis_eod_log.jsonl"
+        rec = {k: v for k, v in res.items() if k not in ("beacon",)}
+        rec["logged_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except Exception:
+        logger.exception("could not write the EOD log")
+
+
 # ───────────────────────────── the nightly job ─────────────────────────────
-def build_sync(base_date: str, now_et: Optional[datetime] = None) -> str:
-    """Build the base for base_date (blocking: run it in a thread), store it, return a one-line result."""
+def build_sync(base_date: str, now_et: Optional[datetime] = None, eod_only: bool = False) -> str:
+    """Build the base for base_date (blocking: run it in a thread), store it, return a one-line result. When FORMULA lists the end-of-day
+    artemis / beacon it also scores base_date's close and stores those flags. eod_only: the base is already held, the flags are what is
+    missing, so give up early while the FINRA file is still absent."""
     import httpx
     t0 = _time.time()
     now_et = now_et or datetime.now(sq.ET)
@@ -540,6 +669,8 @@ def build_sync(base_date: str, now_et: Optional[datetime] = None) -> str:
         return "waiting: FINRA file for %s not published yet" % base_date
     if len(sv) < 3:
         return "only %d FINRA files available (need 3)" % len(sv)
+    if eod_only and base_date not in sv:
+        return "waiting: FINRA file for %s not available" % base_date
     from backend import config
     tradable = {s for s in config.load_tradable_equities() if s.isalpha() and len(s) <= 5}
     sec = sq.SecClient()
@@ -577,6 +708,22 @@ def build_sync(base_date: str, now_et: Optional[datetime] = None) -> str:
     base = compute_base(base_date, nxt, cands, sv, accr, ne8k, sic3, ([b[0] for b in spy_bars], [b[1] for b in spy_bars]), window,
                         datetime.now(timezone.utc).isoformat(timespec="seconds"))
     msg = scan.store_base(base, source="self")
+    eod_note = ""
+    eod_res = None
+    if nightly_active():
+        try:
+            if base_date not in sv:
+                eod_note = "no end-of-day flags: the FINRA file for %s is missing" % base_date
+            else:
+                eod_cands = [dict(t=c["t"], l=c["l"], c1=c.get("c1"), c5=c.get("c5"), c21=c.get("c21")) for c in cands]
+                eod_res = compute_eod(base_date, eod_cands, sv, accr, ne8k, ([b[0] for b in spy_bars], [b[1] for b in spy_bars]),
+                                      quiet_window(cal, base_date))
+                eod_note = "end-of-day flags: artemis %d, beacon %d (%s)" % (len(eod_res["artemis"]), len(eod_res["beacon"]),
+                                                                              store_eod(eod_res))
+                log_eod(eod_res)
+        except Exception as exc:
+            logger.exception("end-of-day flags failed")
+            eod_note = "end-of-day flags failed: %r" % (exc,)
     n_a = sum(1 for r2 in base["rows"] if r2["a"] is not None)
     n_s = sum(1 for r2 in base["rows"] if r2["s"] is not None)
     n_g = sum(1 for r2 in base["rows"] if r2["g"] >= 0)
@@ -585,10 +732,27 @@ def build_sync(base_date: str, now_et: Optional[datetime] = None) -> str:
                 quiet=sum(1 for r2 in base["rows"] if r2["q"]), sv_days=base["sv_days"], sv_asof=base["sv_asof"], fsds=finfo,
                 accr_latest_filed=max((x[1] for x in arows), default=None), sec_calls=sec.calls, feed=feed,
                 split_source="alpaca" if splits is not None else "heuristic", seconds=round(_time.time() - t0, 1),
+                eod=None if eod_res is None else {k: v for k, v in eod_res.items() if k not in ("artemis", "beacon", "members")},
+                eod_note=eod_note,
                 built_at=datetime.now(timezone.utc).isoformat())
     sq._write_json(INFO_PATH(), info)
     logger.info("artemis base: %s | %s", msg, info)
-    return "%s (short volume %d, accruals %d, industry %d of %d names; %.0fs)" % (msg, n_s, n_a, n_g, len(base["rows"]), info["seconds"])
+    return "%s (short volume %d, accruals %d, industry %d of %d names; %.0fs)%s" % (msg, n_s, n_a, n_g, len(base["rows"]), info["seconds"],
+                                                                                   "; " + eod_note if eod_note else "")
+
+
+def eod_due(need: str, now_et: datetime) -> bool:
+    """The end-of-day flags for session `need` are wanted and not stored yet, and there is still time to use them."""
+    if not nightly_active() or not (np is not None):
+        return False
+    hm = (now_et.hour, now_et.minute)
+    if not (hm >= (19, 35) or eod_in_time(now_et)):
+        return False
+    try:
+        from backend import artemis as art
+        return need not in art.load_store()["days"]
+    except Exception:
+        return False
 
 
 async def maybe_build(today: str, now_et: datetime, sessions: list[str]) -> None:
@@ -597,8 +761,11 @@ async def maybe_build(today: str, now_et: datetime, sessions: list[str]) -> None
     if np is None or _RUN["running"]:
         return
     need = scan._need_base_date(today, now_et, sessions)
+    if not need:
+        return
     cur = scan.load_base()
-    if not need or (cur and cur["base_date"] >= need):
+    base_ok = bool(cur and cur["base_date"] >= need)
+    if base_ok and not eod_due(need, now_et):
         return
     if _RUN["delay_for"] != need:                       # a random wait, so the paper and cash bots do not hit the SEC in the same minute
         mx = max(0, sq._env_i("ARTEMIS_BASE_DELAY_MAX_MIN", 8))
@@ -613,8 +780,8 @@ async def maybe_build(today: str, now_et: datetime, sessions: list[str]) -> None
     _RUN["running"] = True
     _RUN["last_try"] = _time.time()
     try:
-        msg = await asyncio.to_thread(build_sync, need, now_et)
-        if msg.startswith("base ") and "stored" in msg.split("(")[0]:
+        msg = await asyncio.to_thread(build_sync, need, now_et, base_ok)
+        if msg.startswith("base ") and "stored" in msg.split("(")[0] and "failed" not in msg and "missing" not in msg:
             logger.info("artemis base: %s", msg)
         else:
             sq._guard_log("artemis_selfbase", "artemis base: " + msg)
