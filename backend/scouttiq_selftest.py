@@ -1217,9 +1217,28 @@ def test_artemis_base(sq):
         ab._RUN["running"] = False
         await ab.maybe_build("2026-12-05", at, ss)                       # a non-session day
         check("maybe_build: not on a day without a session", calls["n"] == 2)
+    os.environ["ARTEMIS_BASE_DELAY_MAX_MIN"] = "0"
+    ab._RUN.update(delay_for="", not_before=0.0)
     asyncio.run(go())
+    # the random start delay
+    os.environ["ARTEMIS_BASE_DELAY_MAX_MIN"] = "8"
+    real_uniform = ab.random.uniform
+    ab.random.uniform = lambda a, b: 300.0
+    sc.BASE_PATH().unlink(missing_ok=True)
+    ab._RUN.update(running=False, last_try=0.0, delay_for="", not_before=0.0)
+    n0 = calls["n"]
+
+    async def go2():
+        await ab.maybe_build("2026-12-02", at, ss)
+        check("start delay: the build waits for its random delay (here 300 s)", calls["n"] == n0 and 290 < ab._RUN["not_before"] - __import__("time").time() <= 300)
+        ab._RUN["not_before"] = 0.0
+        await ab.maybe_build("2026-12-02", at, ss)
+        check("start delay: once it has passed the build runs", calls["n"] == n0 + 1)
+    asyncio.run(go2())
+    ab.random.uniform = real_uniform
+    os.environ.pop("ARTEMIS_BASE_DELAY_MAX_MIN", None)
     ab.build_sync = real
-    ab._RUN.update(running=False, last_try=0.0)
+    ab._RUN.update(running=False, last_try=0.0, delay_for="", not_before=0.0)
 
 
 def test_artemis_build(sq):
@@ -1246,9 +1265,11 @@ def test_artemis_build(sq):
         def __init__(self, js): self._js = js
         def json(self): return self._js
 
+    made = []
+
     class FakeSec:
         gap, last, calls_n = 0.0, 0.0, 0
-        def __init__(self): self.calls = 0; self.c = None
+        def __init__(self): self.calls = 0; self.c = None; made.append(self)
         def get(self, url):
             self.calls += 1
             calls["sec"].append(url)
@@ -1290,6 +1311,7 @@ def test_artemis_build(sq):
         check("build_sync: quiet flag follows the 8-K records (an original non-earnings 8-K in the window -> not quiet)",
               b and {r["q"] for r in b["rows"]} == {0, 1})
         info = sq._read_json(ab.INFO_PATH(), {})
+        check("build_sync: SEC pace defaults to 3 requests a second (ARTEMIS_SEC_RPS)", abs(made[0].gap - 1 / 3.0) < 1e-9, str(made[0].gap))
         check("build_sync: the build summary file is written", info.get("names") == 220 and info.get("with_accruals") == 220 and info.get("split_source") == "alpaca" and info.get("sv_days") == 5, str(info))
         check("build_sync: bars asked for the SEC-listed tradable names with the bot's feed", calls["bars"][0][0] == n and calls["bars"][0][1] == "sip", str(calls["bars"][:2]))
         # the scan can use it: one cycle over the stored base

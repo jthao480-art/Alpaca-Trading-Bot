@@ -19,6 +19,8 @@ Disclosed differences from the research base (it uses the research engine's clea
   ARTEMIS_BASE_MIN_PRICE / ARTEMIS_BASE_MIN_DV20   eligibility floors (default 3 and 1,000,000)
   ARTEMIS_BASE_FEED     Alpaca feed for the bars (default SCOUTTIQ_BARS_FEED, else sip)
   ARTEMIS_SEC_BUDGET_CALLS   SEC requests per build (default 4000)
+  ARTEMIS_SEC_RPS       SEC requests per second during the build (default 3; the SEC allows 10 per address, and the bots may share one)
+  ARTEMIS_BASE_DELAY_MAX_MIN   the build starts a random 0 to N minutes after it is due (default 8), so two bots do not hit the SEC together
   SEC_USER_AGENT        required by the SEC ("Name contact@email"), the same variable the Ares nightly build uses
 
   python -m backend.artemis_base build [YYYY-MM-DD] | status | selftest
@@ -33,6 +35,7 @@ import json
 import logging
 import math
 import os
+import random
 import sys
 import tempfile
 import time as _time
@@ -72,7 +75,7 @@ INFO_PATH = lambda: sq.data_dir() / "artemis_base_info.json"
 SEC_PATH = lambda: sq.data_dir() / "artemis_sec.json"
 FSDS_DIR = lambda: sq.data_dir() / "artemis_fsds"
 FINRA_DIR = lambda: sq.data_dir() / "artemis_finra"
-_RUN: dict[str, Any] = {"running": False, "last_try": 0.0, "day": ""}
+_RUN: dict[str, Any] = {"running": False, "last_try": 0.0, "day": "", "delay_for": "", "not_before": 0.0}
 
 
 def source() -> str:
@@ -540,6 +543,7 @@ def build_sync(base_date: str, now_et: Optional[datetime] = None) -> str:
     from backend import config
     tradable = {s for s in config.load_tradable_equities() if s.isalpha() and len(s) <= 5}
     sec = sq.SecClient()
+    sec.gap = 1.0 / max(0.5, sq._env_f("ARTEMIS_SEC_RPS", 3.0))        # the SEC allows 10 requests a second per address; two bots and other jobs may share one
     r = sec.get("https://www.sec.gov/files/company_tickers.json")
     if r is None:
         return "could not load the SEC ticker map"
@@ -595,6 +599,14 @@ async def maybe_build(today: str, now_et: datetime, sessions: list[str]) -> None
     need = scan._need_base_date(today, now_et, sessions)
     cur = scan.load_base()
     if not need or (cur and cur["base_date"] >= need):
+        return
+    if _RUN["delay_for"] != need:                       # a random wait, so the paper and cash bots do not hit the SEC in the same minute
+        mx = max(0, sq._env_i("ARTEMIS_BASE_DELAY_MAX_MIN", 8))
+        _RUN["delay_for"] = need
+        _RUN["not_before"] = _time.time() + random.uniform(0, mx * 60.0)
+        if mx:
+            logger.info("artemis base: building the %s base in about %d s", need, int(_RUN["not_before"] - _time.time()))
+    if _time.time() < _RUN["not_before"]:
         return
     if _time.time() - _RUN["last_try"] < 1200:
         return
