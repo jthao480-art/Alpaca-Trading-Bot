@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import time as _time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -58,7 +59,62 @@ def _env_i(name: str, default: int) -> int:
         return default
 
 
+FORMULA_NAMES = ("old", "ares", "artemis", "beacon", "artemis_id", "beacon_id")
+_FORMULA_ALIAS = {"artemis_intraday": "artemis_id", "beacon_intraday": "beacon_id", "artemisid": "artemis_id", "beaconid": "beacon_id"}
+_FORMULA_WARNED: set = set()
+
+
+def formula_spec() -> Optional[dict]:
+    """The ONE switch: FORMULA=<names joined by +>, e.g. FORMULA=ares  |  artemis+beacon  |  old+ares:shadow.
+
+    Names: old (the original agents), ares (scoutTiq), artemis, beacon (end-of-day flags, bought at the next open),
+    artemis_id, beacon_id (the intraday flags, bought when they appear), or none (pause: nothing opens a new position).
+    A name may carry :shadow (log its flags, place no orders) or :on (the default). Whatever is listed may open positions;
+    everything else is refused at the order chokepoint. Open positions always keep their own exit date, whatever the switch says.
+
+    Returns None when FORMULA is unset or unreadable: then the legacy SCOUTTIQ_MODE / SCOUTTIQ_ONLY variables apply unchanged.
+    Otherwise {"old": bool, "ares": "off|shadow|on", "artemis": ..., "beacon": ..., "raw": text}. FORMULA wins over SCOUTTIQ_MODE/ONLY."""
+    raw = _env("FORMULA", "")
+    if not raw:
+        return None
+    out: dict = {"old": False, "ares": "off", "artemis": "off", "beacon": "off", "artemis_id": "off", "beacon_id": "off", "raw": raw}
+    good = 0
+    for tok in [t for t in re.split(r"[+,;/\s]+", raw.lower()) if t]:
+        name, _, suffix = tok.partition(":")
+        name = name.replace("-", "_")
+        name = _FORMULA_ALIAS.get(name, name)
+        if name in ("none", "pause", "paused"):
+            good += 1
+            continue
+        if name not in FORMULA_NAMES or suffix not in ("", "on", "shadow"):
+            if tok not in _FORMULA_WARNED:
+                _FORMULA_WARNED.add(tok)
+                logger.error("scouttiq: FORMULA token %r not understood (names: %s, optional :shadow)", tok, ", ".join(FORMULA_NAMES))
+            continue
+        good += 1
+        if name == "old":
+            out["old"] = True
+        else:
+            out[name] = "shadow" if suffix == "shadow" else "on"
+    if good == 0:
+        if raw not in _FORMULA_WARNED:
+            _FORMULA_WARNED.add(raw)
+            logger.error("scouttiq: FORMULA=%r has no usable name - ignoring it and using SCOUTTIQ_MODE/SCOUTTIQ_ONLY", raw)
+        return None
+    return out
+
+
+def agent_active() -> bool:
+    """Should the background loop run at all? Legacy: only when SCOUTTIQ_MODE is shadow/on. With FORMULA: always
+    (so positions that are already open still exit on schedule even when the formula is flipped to old or none)."""
+    return formula_spec() is not None or mode() != "off"
+
+
 def mode() -> str:
+    """The Ares (scoutTiq) entry mode: off / shadow / on. FORMULA decides it when set, else SCOUTTIQ_MODE."""
+    sp = formula_spec()
+    if sp is not None:
+        return sp["ares"]
     m = _env("SCOUTTIQ_MODE", "off").lower()
     return m if m in ("off", "shadow", "on") else "off"
 
@@ -69,7 +125,11 @@ def hold_sessions() -> int:
 
 
 def only_mode() -> bool:
-    """SCOUTTIQ_ONLY=true: every other entry path (and new shorts) is refused at the order chokepoint."""
+    """SCOUTTIQ_ONLY=true: every other entry path (and new shorts) is refused at the order chokepoint.
+    With FORMULA set it is simply 'old is not listed'."""
+    sp = formula_spec()
+    if sp is not None:
+        return not sp["old"]
     return _env("SCOUTTIQ_ONLY", "false").lower() in ("1", "true", "yes", "on")
 
 
@@ -494,7 +554,7 @@ async def order_verdict(payload: dict, short_open: bool, long_qty_lookup) -> Opt
     symbol = str(payload.get("symbol", "")).upper()
     if side == "sell":
         if is_held(symbol):
-            _guard_log("hold:" + symbol, "scouttiq_hold: refusing sell of %s (held until its 5-session exit)" % symbol)
+            _guard_log("hold:" + symbol, "scouttiq_hold: refusing sell of %s (held until its exit date)" % symbol)
             return "scouttiq_hold"
         if only_mode() and short_open and not allow_shorts():
             _guard_log("short:" + symbol, "scouttiq_only: refusing new short %s" % symbol)
@@ -1224,10 +1284,11 @@ async def _exit_pass(today: str, now_et: datetime, sessions: list[str]) -> None:
             continue
         reason = None
         ex = pos.get("exit_date") or ""
+        tag = pos.get("formula") or "scouttiq_5d"                    # artemis / beacon positions carry their own exit date and name
         if ex and today > ex:
-            reason = "scouttiq_5d_exit_overdue"
+            reason = tag + "_exit_overdue"
         elif ex and today == ex and (now_et.hour, now_et.minute) >= exit_trigger_hm(today):
-            reason = "scouttiq_5d_exit"
+            reason = tag + "_exit"
         if reason is None and stop_pct > 0 and live is not None:
             try:
                 if float(live[sym].get("unrealized_plpc") or 0) <= -abs(stop_pct) / 100.0:
@@ -1296,6 +1357,8 @@ def read_flag_rows() -> list[dict]:
                 continue
             if r.get("event") or not r.get("symbol") or not r.get("date"):
                 continue
+            if r.get("formula") in ("artemis", "beacon", "artemis_id", "beacon_id"):
+                continue                                    # shares the log (so the hold guard sees it) but is not an Ares flag
             rows.append(r)
     return rows
 
@@ -1535,11 +1598,11 @@ async def _maybe_build(today: str, now_et: datetime) -> None:
 
 
 async def monitor_scouttiq() -> None:
-    """Background task started from main.py. Does nothing at all when SCOUTTIQ_MODE is off."""
-    if mode() == "off":
-        logger.info("scouttiq: mode off (set SCOUTTIQ_MODE=shadow or on)")
+    """Background task started from main.py. With no FORMULA it does nothing at all when SCOUTTIQ_MODE is off."""
+    if not agent_active():
+        logger.info("scouttiq: off (set FORMULA=ares|artemis|beacon|old, or SCOUTTIQ_MODE=shadow/on)")
         return
-    logger.info("scouttiq: started mode=%s only=%s hold_sessions=%d", mode(), only_mode(), hold_sessions())
+    logger.info("scouttiq: started formula=%s ares=%s only=%s hold_sessions=%d", _env("FORMULA", "(unset)"), mode(), only_mode(), hold_sessions())
     cycle_a = max(5, _env_i("SCOUTTIQ_CYCLE_MINUTES", 15)) * 60
     cycle_b = 5 * 60
     while True:
@@ -1550,7 +1613,7 @@ async def monitor_scouttiq() -> None:
                 sessions = await _sessions(today)
                 if today in sessions:
                     hm = (now_et.hour, now_et.minute)
-                    if (9, 35) <= hm < close_hm(today):
+                    if mode() != "off" and (9, 35) <= hm < close_hm(today):
                         base = load_base()
                         if base is None:
                             _guard_log("nobase", "scouttiq: no base file yet (run `python -m backend.scouttiq build`)")
@@ -1562,10 +1625,16 @@ async def monitor_scouttiq() -> None:
                             elif t - _RUN["last_b"] >= cycle_b:
                                 _RUN["last_b"] = t
                                 await _live_cycle(base, today, now_et, sessions, full=False)
-                    if mode() == "on":
-                        await _exit_pass(today, now_et, sessions)
-                    await _maybe_build(today, now_et)
-                    await _maybe_outcomes(today, now_et)
+                    if mode() == "on" or formula_spec() is not None:
+                        await _exit_pass(today, now_et, sessions)      # with FORMULA always: open positions exit whatever is switched on
+                    try:
+                        from backend import artemis as _art            # Artemis / Beacon: never lets an error reach the Ares loop
+                        await _art.run_pass(today, now_et, sessions)
+                    except Exception:
+                        logger.exception("artemis pass error")
+                    if mode() != "off":
+                        await _maybe_build(today, now_et)
+                        await _maybe_outcomes(today, now_et)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1589,9 +1658,13 @@ if __name__ == "__main__":
     elif cmd == "status":
         b = load_base()
         st = load_state()
+        sp = formula_spec()
+        print("FORMULA=%s -> %s" % (_env("FORMULA", "(unset: legacy SCOUTTIQ_MODE/ONLY apply)"),
+                                    "legacy" if sp is None else {k: v for k, v in sp.items() if k != "raw"}))
         print("mode=%s only=%s hold_sessions=%d allow_shorts=%s" % (mode(), only_mode(), hold_sessions(), allow_shorts()))
         print("base:", None if not b else {"formation": b["formation_date"], "rows": len(b["rows"]), **b.get("stats", {})})
-        print("open scouttiq positions:", {k: (v.get("state"), v.get("entry_date"), v.get("exit_date")) for k, v in st["positions"].items()})
+        print("open scouttiq positions:", {k: (v.get("formula") or "ares", v.get("state"), v.get("entry_date"), v.get("exit_date"))
+                                           for k, v in st["positions"].items()})
     elif cmd == "flags-now":
         b = load_base()
         today = datetime.now(ET).date().isoformat()
