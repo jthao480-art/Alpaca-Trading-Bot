@@ -486,23 +486,860 @@ def test_price(sq):
     check("full outcomes text carries the regime and price blocks", "by flag price" in (sq.format_outcomes(sq.summarize_outcomes(out)) + sq.format_regime(sq.summarize_regime(out)) + txt))
 
 
+def test_formula(sq):
+    for k in ("FORMULA", "SCOUTTIQ_MODE", "SCOUTTIQ_ONLY"):
+        os.environ.pop(k, None)
+    check("FORMULA unset: no spec, legacy mode off", sq.formula_spec() is None and sq.mode() == "off" and not sq.agent_active())
+    os.environ["SCOUTTIQ_MODE"] = "on"
+    os.environ["SCOUTTIQ_ONLY"] = "true"
+    check("FORMULA unset: legacy MODE/ONLY still decide", sq.mode() == "on" and sq.only_mode() and sq.agent_active())
+    os.environ["FORMULA"] = "old"
+    sp = sq.formula_spec()
+    check("old: nothing new listed, old allowed", sp["old"] and sp["ares"] == "off" and sp["artemis"] == "off" and sp["beacon"] == "off", str(sp))
+    check("FORMULA wins over SCOUTTIQ_MODE/ONLY", sq.mode() == "off" and not sq.only_mode() and sq.agent_active())
+    os.environ["FORMULA"] = "ares"
+    check("ares: Ares on, old refused", sq.mode() == "on" and sq.only_mode())
+    os.environ["FORMULA"] = " Ares + Artemis:shadow , beacon "
+    sp = sq.formula_spec()
+    check("mixed case, spaces, commas and :shadow parse", sp["ares"] == "on" and sp["artemis"] == "shadow" and sp["beacon"] == "on" and not sp["old"], str(sp))
+    os.environ["FORMULA"] = "old+ares"
+    sp = sq.formula_spec()
+    check("old+ares: both allowed", sp["old"] and sp["ares"] == "on" and not sq.only_mode())
+    os.environ["FORMULA"] = "bogus"
+    check("unreadable FORMULA falls back to legacy", sq.formula_spec() is None and sq.mode() == "on" and sq.only_mode())
+    os.environ["FORMULA"] = "artemis:weird"
+    check("bad suffix ignored, falls back", sq.formula_spec() is None)
+    os.environ["FORMULA"] = "ares+bogus"
+    sp = sq.formula_spec()
+    check("one good name survives a bad one", sp is not None and sp["ares"] == "on")
+    os.environ["FORMULA"] = "none"
+    sp = sq.formula_spec()
+    check("none: pause, nothing opens, loop still runs", sp is not None and not sp["old"] and sp["ares"] == "off" and sq.only_mode() and sq.agent_active())
+    os.environ["FORMULA"] = "artemis+beacon"
+    check("artemis+beacon: Ares off for entries", sq.mode() == "off" and sq.only_mode())
+    for k in ("FORMULA", "SCOUTTIQ_MODE", "SCOUTTIQ_ONLY"):
+        os.environ.pop(k, None)
+
+
+def test_artemis_feed(sq):
+    from backend import artemis as art
+    tmp = tempfile.mkdtemp()
+    sq.data_dir = lambda: __import__("pathlib").Path(tmp)
+    sq._STATE_CACHE.update(mtime=None, path=None, data=None)
+    days, prob = art.parse_feed({"formation_date": "2026-11-30", "artemis": ["aaa", "BBB", "bad sym", "AAA"], "beacon": "BBB, CCC", "extra_on": False})
+    d = days.get("2026-11-30", {})
+    check("feed: symbols upper-cased, de-duplicated, bad ones dropped", d.get("artemis") == ["AAA", "BBB"] and prob, str(days) + str(prob))
+    check("feed: beacon is always a superset of artemis", d.get("beacon") == ["AAA", "BBB", "CCC"], str(d))
+    check("feed: extra_on kept as a bool", d.get("extra_on") is False)
+    days, prob = art.parse_feed({"formation_date": "30/11/2026", "artemis": ["AAA"]})
+    check("feed: bad date refused", not days and prob)
+    days, prob = art.parse_feed({"formation_date": "2026-11-30"})
+    check("feed: a day with no lists refused", not days and prob)
+    days, prob = art.parse_feed({"days": [{"formation_date": "2026-11-27", "artemis": ["X"]}, {"formation_date": "2026-11-30", "beacon": ["Y"]}]})
+    check("feed: several days in one file", sorted(days) == ["2026-11-27", "2026-11-30"] and days["2026-11-30"]["artemis"] == [])
+    os.environ["ARTEMIS_SANITY_MAX"] = "3"
+    days, prob = art.parse_feed({"formation_date": "2026-11-30", "artemis": ["A", "B", "C", "D"]})
+    check("feed: an implausibly long list refuses the whole day", not days and prob, str(prob))
+    del os.environ["ARTEMIS_SANITY_MAX"]
+    days, _ = art.parse_feed({"formation_date": "2026-11-30", "artemis": ["AAA"], "beacon": ["AAA", "ZZZ"]})
+    n, notes = art.merge_days(days)
+    check("merge stores a new day", n == 1 and art.load_store()["days"]["2026-11-30"]["artemis"] == ["AAA"])
+    n, notes = art.merge_days(days)
+    check("merge of an identical day changes nothing", n == 0)
+    days2, _ = art.parse_feed({"formation_date": "2026-11-30", "artemis": ["AAA", "QQQ"]})
+    n, notes = art.merge_days(days2)
+    check("before any trade a changed list replaces the old one", n == 1 and art.load_store()["days"]["2026-11-30"]["artemis"] == ["AAA", "QQQ"])
+    st = sq.load_state()
+    st.setdefault("sig_done", {})["2026-11-30:artemis:on"] = {"n_flags": 2, "n_taken": 1}
+    sq.save_state(st)
+    days3, _ = art.parse_feed({"formation_date": "2026-11-30", "artemis": ["NEW"]})
+    n, notes = art.merge_days(days3)
+    check("after orders went out a changed list is ignored and reported", n == 0 and notes and art.load_store()["days"]["2026-11-30"]["artemis"] == ["AAA", "QQQ"], str(notes))
+    a = art.pick_order("2026-12-01", "artemis", ["AAA", "BBB", "CCC", "DDD", "EEE"])
+    check("pick order is deterministic and not alphabetical", a == art.pick_order("2026-12-01", "artemis", ["EEE", "DDD", "CCC", "BBB", "AAA"]) and a != sorted(a))
+
+
+def test_artemis_flow(sq):
+    from backend import artemis as art
+    tmp = tempfile.mkdtemp()
+    os.environ["DATA_DIR"] = tmp
+    sq.data_dir = lambda: __import__("pathlib").Path(tmp)
+    calls = {"buys": [], "sells": [], "ledger": [], "risk_fail": None}
+    ex = types.ModuleType("backend.execution")
+
+    async def place_market_buy(sym, qty, *a, **k):
+        assert sq.SCOUTTIQ_CTX.get(), "buy must carry the scoutTiq context"
+        calls["buys"].append((sym, qty))
+        return "oid-" + sym, 20.0
+
+    async def get_latest_price(sym):
+        return 20.0
+
+    async def place_market_sell(sym, qty):
+        assert sq.SCOUTTIQ_CTX.get(), "sell must carry the scoutTiq context"
+        calls["sells"].append((sym, qty))
+        return "sell-" + sym
+
+    async def _buy_risk_check(sym, qty, px):
+        if calls["risk_fail"]:
+            return False, calls["risk_fail"], 0.0
+        return True, "ok", float(qty)
+
+    async def _get_open_positions():
+        return [{"symbol": s, "qty": str(p["qty"]), "unrealized_plpc": "0.0"} for s, p in sq.load_state()["positions"].items()]
+
+    ex.place_market_buy, ex.get_latest_price, ex.place_market_sell, ex._get_open_positions = place_market_buy, get_latest_price, place_market_sell, _get_open_positions
+    ex._buy_risk_check = _buy_risk_check
+    led = types.ModuleType("backend.services.trade_ledger_service")
+    store = {}
+    led.load_ledger = lambda: store
+    led.add_entry = lambda ledger, **k: ledger.setdefault(k["symbol"], []).append({**k, "status": "open"})
+    bot = types.ModuleType("backend.botv3")
+    bot.save_ledger = lambda l: None
+    bot.close_entry = lambda ledger, **k: calls["ledger"].append(k)
+    for name, mod in (("backend.execution", ex), ("backend.services.trade_ledger_service", led), ("backend.botv3", bot)):
+        sys.modules[name] = mod
+    sq._STATE_CACHE.update(mtime=None, path=None, data=None)
+    sessions = sq.weekday_sessions(datetime(2026, 11, 1).date(), datetime(2027, 1, 31).date())
+    today = "2026-12-02"
+    sq._today_et = lambda: today
+    et = sq.ET
+    fdate = "2026-12-01"
+    exit22 = sq.session_offset(sessions, fdate, 22)
+    A = ["A%d" % i for i in range(1, 8)]                         # 7 Artemis names
+    days, _ = art.parse_feed({"formation_date": fdate, "artemis": A, "beacon": A + ["B1", "B2"], "extra_on": False})
+    art.merge_days(days)
+    at = lambda h, m, day=today: datetime(int(day[:4]), int(day[5:7]), int(day[8:10]), h, m, tzinfo=et)
+
+    async def run():
+        os.environ.pop("FORMULA", None)
+        await art.run_pass(today, at(9, 40), sessions)
+        check("no FORMULA: Artemis does nothing", calls["buys"] == [])
+        os.environ["FORMULA"] = "artemis"
+        await art.run_pass(today, at(9, 20), sessions)
+        check("before 09:31 nothing is bought", calls["buys"] == [])
+        await art.run_pass(today, at(9, 40), sessions)
+        want = art.pick_order(fdate, "artemis", A)[:5]
+        check("5 bought (the default daily cap), in the fixed order", [b[0] for b in calls["buys"]] == want, str(calls["buys"]))
+        check("qty = position $ / price", calls["buys"][0][1] == 25)
+        pos = sq.load_state()["positions"]
+        check("positions tagged artemis with the 22-session exit", all(p["formula"] == "artemis" and p["exit_date"] == exit22 for p in pos.values()) and len(pos) == 5, str(pos))
+        check("exit date is the close of session t+22", len([x for x in sessions if fdate < x <= exit22]) == 22, exit22)
+        rows = [json.loads(x) for x in sq.FLAGS_PATH().read_text().strip().splitlines()]
+        capped = [r for r in rows if r.get("why_not") == "max_new_per_day"]
+        check("the 2 flags over the cap are logged as max_new_per_day", len(capped) == 2, str(capped))
+        n = len(calls["buys"])
+        await art.run_pass(today, at(9, 45), sessions)
+        check("second pass the same day buys nothing more", len(calls["buys"]) == n)
+        # guard: held names cannot be sold; with artemis only, other buys are refused
+        async def lq(sym):
+            return 0.0
+        v = await sq.order_verdict({"symbol": want[0], "side": "sell"}, False, lq)
+        check("sell of a held Artemis name refused", v == "scouttiq_hold", str(v))
+        v = await sq.order_verdict({"symbol": "ZZZ", "side": "buy"}, False, lq)
+        check("FORMULA=artemis: an old-formula buy is refused", v == "scouttiq_only_buy", str(v))
+        os.environ["FORMULA"] = "old+artemis"
+        v = await sq.order_verdict({"symbol": "ZZZ", "side": "buy"}, False, lq)
+        check("FORMULA=old+artemis: old buys allowed", v is None, str(v))
+        # beacon joins: only its own extra names (artemis names are not repeated)
+        os.environ["FORMULA"] = "artemis+beacon"
+        await art.run_pass(today, at(9, 50), sessions)
+        check("beacon adds only B1 and B2", sorted(b[0] for b in calls["buys"][n:]) == ["B1", "B2"], str(calls["buys"][n:]))
+        check("beacon positions tagged beacon", all(sq.load_state()["positions"][s]["formula"] == "beacon" for s in ("B1", "B2")))
+        # shadow: logs, no orders; then on the same day on really buys
+        d2 = "2026-12-02"
+        days2, _ = art.parse_feed({"formation_date": d2, "artemis": ["C1", "C2"], "beacon": ["C1", "C2"]})
+        art.merge_days(days2)
+        t2 = "2026-12-03"
+        sq._today_et = lambda: t2
+        os.environ["FORMULA"] = "artemis:shadow"
+        nb = len(calls["buys"])
+        await art.run_pass(t2, at(9, 40, t2), sessions)
+        check("shadow places no order", len(calls["buys"]) == nb)
+        rows = [json.loads(x) for x in sq.FLAGS_PATH().read_text().strip().splitlines()]
+        check("shadow flags are logged", sum(1 for r in rows if r.get("formation_date") == d2 and r.get("why_not") == "shadow") == 2)
+        os.environ["FORMULA"] = "artemis"
+        await art.run_pass(t2, at(9, 41, t2), sessions)
+        check("switching shadow -> on the same morning still buys", sorted(b[0] for b in calls["buys"][nb:]) == ["C1", "C2"], str(calls["buys"][nb:]))
+        # a signal that is too old is not traded; one session late only when allowed
+        t3 = "2026-12-04"
+        sq._today_et = lambda: t3
+        nb = len(calls["buys"])
+        await art.run_pass(t3, at(9, 40, t3), sessions)
+        check("signal from two sessions ago is not traded by default", len(calls["buys"]) == nb)
+        d3 = "2026-12-03"
+        days3, _ = art.parse_feed({"formation_date": d3, "artemis": ["D1"]})
+        art.merge_days(days3)
+        os.environ["ARTEMIS_MAX_LAG_SESSIONS"] = "1"
+        d4 = "2026-12-02"
+        await art.run_pass(t3, at(9, 40, t3), sessions)
+        check("formation 12-03 (the normal one) is traded on 12-04", "D1" in [b[0] for b in calls["buys"][nb:]], str(calls["buys"][nb:]))
+        del os.environ["ARTEMIS_MAX_LAG_SESSIONS"]
+        # exits: nothing before the exit date, sold at 15:56 on it, reason named for the formula
+        os.environ["FORMULA"] = "old"
+        ns = len(calls["sells"])
+        d5 = sq.session_offset(sessions, today, 5)
+        sq._RUN["last_live_check"] = 0.0
+        await sq._exit_pass(d5, at(15, 57, d5), sessions)
+        check("no Artemis sale on session 5 (22-session hold)", len(calls["sells"]) == ns and sq.is_held(want[0]))
+        sq._RUN["last_live_check"] = 0.0
+        await sq._exit_pass(exit22, at(15, 40, exit22), sessions)
+        check("no sale before 15:56 on the exit date", len(calls["sells"]) == ns)
+        sq._RUN["last_live_check"] = 0.0
+        await sq._exit_pass(exit22, at(15, 57, exit22), sessions)
+        sold = sorted(s[0] for s in calls["sells"][ns:])
+        check("the 12-01 formation batch is sold on its exit date, FORMULA=old", sold == sorted(want + ["B1", "B2"]), str(sold))
+        check("exit reasons are named for the formula", {k.get("reason") for k in calls["ledger"]} >= {"artemis_exit", "beacon_exit"}, str([k.get("reason") for k in calls["ledger"]]))
+        rows = [json.loads(x) for x in sq.FLAGS_PATH().read_text().strip().splitlines()]
+        check("Ares outcome scoring ignores Artemis/Beacon rows", all(r.get("formula") not in ("artemis", "beacon") for r in sq.read_flag_rows()) and any(r.get("formula") == "artemis" for r in rows))
+        # a risk refusal is logged with its reason and holds nothing
+        os.environ["FORMULA"] = "artemis"
+        t4 = "2026-12-07"
+        sq._today_et = lambda: t4
+        days4, _ = art.parse_feed({"formation_date": "2026-12-04", "artemis": ["R1"]})
+        art.merge_days(days4)
+        calls["risk_fail"] = "max_positions_reached"
+        nb = len(calls["buys"])
+        await art.run_pass(t4, at(9, 40, t4), sessions)
+        rows = [json.loads(x) for x in sq.FLAGS_PATH().read_text().strip().splitlines()]
+        check("risk refusal: reason logged, nothing bought or held", len(calls["buys"]) == nb and not sq.is_held("R1") and rows[-1].get("why_not") == "max_positions_reached", str(rows[-1]))
+        calls["risk_fail"] = None
+
+    asyncio.run(run())
+    for k in ("FORMULA", "ARTEMIS_MAX_LAG_SESSIONS", "ARTEMIS_SANITY_MAX"):
+        os.environ.pop(k, None)
+
+
+def test_artemis_intraday(sq):
+    from backend import artemis as art
+    # tokens and aliases
+    os.environ["FORMULA"] = "old+artemis_id+Beacon-Intraday:shadow"
+    sp = sq.formula_spec()
+    check("intraday tokens parse (alias and :shadow)", sp["old"] and sp["artemis_id"] == "on" and sp["beacon_id"] == "shadow" and sp["artemis"] == "off", str(sp))
+    os.environ["FORMULA"] = "artemis_id"
+    check("FORMULA=artemis_id: Ares off, old refused", sq.mode() == "off" and sq.only_mode() and sq.agent_active())
+    os.environ.pop("FORMULA", None)
+    # parsing
+    days, prob = art.parse_intraday({"intraday": [
+        {"date": "2026-12-02", "list": "artemis", "symbol": "aaa", "time": "09:37", "price": 12.5, "rules": ["m1", "m2"]},
+        {"date": "2026-12-02", "list": "artemis", "symbol": "AAA", "time": "09:52", "price": 13.0},
+        {"session": "2026-12-02", "signal": "Beacon", "ticker": "BBB", "flag_time": "10:05:30", "flag_price": "7.1"},
+        {"list": "artemis", "symbol": "CCC", "ts": "2026-12-02T15:20:00Z", "price": 30.0},
+        {"date": "2026-12-02", "list": "artemis", "symbol": "bad sym", "time": "09:40", "price": 5},
+        {"date": "2026-12-02", "list": "artemis", "symbol": "DDD", "time": "25:99", "price": 5},
+        {"date": "2026-12-02", "list": "artemis", "symbol": "EEE", "time": "09:40", "price": 0},
+        {"date": "2026-12-02", "list": "other", "symbol": "FFF", "time": "09:40", "price": 5}]})
+    rows = days.get("2026-12-02", [])
+    by = {(r["list"], r["symbol"]): r for r in rows}
+    check("intraday: first flag of a name wins", by[("artemis", "AAA")]["minute"] == 9 * 60 + 37 and by[("artemis", "AAA")]["price"] == 12.5, str(rows))
+    check("intraday: aliases and seconds accepted", ("beacon", "BBB") in by and by[("beacon", "BBB")]["minute"] == 10 * 60 + 5)
+    check("intraday: an ISO UTC time is converted to ET", ("artemis", "CCC") in by and by[("artemis", "CCC")]["minute"] == 10 * 60 + 20, str(by.get(("artemis", "CCC"))))
+    check("intraday: bad symbol, bad time, zero price, unknown list are dropped and reported", len(rows) == 3 and len(prob) >= 4, str(prob))
+    check("intraday: rows sorted by time", [r["minute"] for r in rows] == sorted(r["minute"] for r in rows))
+    # flow
+    tmp = tempfile.mkdtemp()
+    sq.data_dir = lambda: __import__("pathlib").Path(tmp)
+    calls = {"buys": [], "sells": [], "ledger": [], "px": {}}
+    ex = types.ModuleType("backend.execution")
+
+    async def place_market_buy(sym, qty, *a, **k):
+        assert sq.SCOUTTIQ_CTX.get()
+        calls["buys"].append((sym, qty))
+        return "oid-" + sym, calls["px"].get(sym, 20.0)
+
+    async def get_latest_price(sym):
+        return calls["px"].get(sym, 20.0)
+
+    async def place_market_sell(sym, qty):
+        calls["sells"].append((sym, qty))
+        return "sell-" + sym
+
+    async def _buy_risk_check(sym, qty, px):
+        return True, "ok", float(qty)
+
+    async def _get_open_positions():
+        return [{"symbol": s, "qty": str(p["qty"]), "unrealized_plpc": "0.0"} for s, p in sq.load_state()["positions"].items()]
+
+    ex.place_market_buy, ex.get_latest_price, ex.place_market_sell, ex._get_open_positions = place_market_buy, get_latest_price, place_market_sell, _get_open_positions
+    ex._buy_risk_check = _buy_risk_check
+    led = types.ModuleType("backend.services.trade_ledger_service")
+    store = {}
+    led.load_ledger = lambda: store
+    led.add_entry = lambda ledger, **k: ledger.setdefault(k["symbol"], []).append({**k, "status": "open"})
+    bot = types.ModuleType("backend.botv3")
+    bot.save_ledger = lambda l: None
+    bot.close_entry = lambda ledger, **k: calls["ledger"].append(k)
+    for name, mod in (("backend.execution", ex), ("backend.services.trade_ledger_service", led), ("backend.botv3", bot)):
+        sys.modules[name] = mod
+    sq._STATE_CACHE.update(mtime=None, path=None, data=None)
+    sessions = sq.weekday_sessions(datetime(2026, 11, 1).date(), datetime(2027, 1, 31).date())
+    today = "2026-12-02"
+    sq._today_et = lambda: today
+    et = sq.ET
+    at = lambda h, m: datetime(2026, 12, 2, h, m, tzinfo=et)
+    r = lambda lst, sym, hm, px: {"list": lst, "symbol": sym, "time": hm, "price": px, "rules": ["m1"], "date": today}
+    feed = {"intraday": [r("artemis", "I1", "09:37", 20.0), r("artemis", "I2", "09:37", 20.0), r("beacon", "I1", "09:37", 20.0),
+                         r("beacon", "J1", "09:50", 20.0), r("artemis", "OLD", "09:20", 20.0), r("artemis", "MOV", "10:00", 20.0)]}
+    d2, _ = art.parse_intraday(feed)
+    art.merge_intraday(d2)
+    check("merge stores intraday rows once", art.merge_intraday(d2) == 0 and len(art.load_store()["intraday"][today]) == 6)
+
+    async def run():
+        os.environ["FORMULA"] = "artemis_id"
+        await art.run_pass(today, at(9, 20), sessions)
+        check("intraday: nothing before 09:31", calls["buys"] == [])
+        calls["px"]["MOV"] = 21.5                               # 7.5% above the feed price
+        await art.run_pass(today, at(10, 2), sessions)
+        bought = [b[0] for b in calls["buys"]]
+        check("intraday: Artemis rows bought in flag order, stale and moved ones not", bought == ["I1", "I2"], str(calls["buys"]))
+        rows_log = [json.loads(x) for x in sq.FLAGS_PATH().read_text().strip().splitlines()]
+        why = {x["symbol"]: x.get("why_not") for x in rows_log if x.get("formula") == "artemis_id"}
+        check("intraday: a flag older than the 30-minute limit when first seen is stale_flag", why.get("OLD") == "stale_flag", str(why))
+        check("intraday: a price that ran >3% from the feed price is refused as price_moved", why.get("MOV") == "price_moved", str(why))
+        pos = sq.load_state()["positions"]
+        ex_expected = sq.session_offset(sessions, today, 22)
+        check("intraday: exit is the close 22 sessions after the ENTRY session", all(p["exit_date"] == ex_expected and p["formula"] == "artemis_id" for p in pos.values()) and set(pos) >= {"I1", "I2"}, str(pos))
+        n = len(calls["buys"])
+        await art.run_pass(today, at(10, 5), sessions)
+        check("intraday: each row is acted on once", len(calls["buys"]) == n)
+        # beacon_id joins: its own extra names only, Artemis names are not repeated
+        os.environ["FORMULA"] = "artemis_id+beacon_id"
+        await art.run_pass(today, at(10, 6), sessions)
+        check("intraday: beacon_id buys only J1", [b[0] for b in calls["buys"][n:]] == ["J1"], str(calls["buys"][n:]))
+        # a flag that is already old when first seen is logged as stale and not bought
+        feed2 = {"intraday": [r("artemis", "STALE", "09:40", 20.0)]}
+        art.merge_intraday(art.parse_intraday(feed2)[0])
+        n = len(calls["buys"])
+        await art.run_pass(today, at(11, 0), sessions)
+        rows_log = [json.loads(x) for x in sq.FLAGS_PATH().read_text().strip().splitlines()]
+        check("intraday: 80-minute-old flag is stale_flag, no order", len(calls["buys"]) == n and any(x.get("symbol") == "STALE" and x.get("why_not") == "stale_flag" for x in rows_log))
+        # shadow
+        os.environ["FORMULA"] = "artemis_id:shadow"
+        feed3 = {"intraday": [r("artemis", "SH1", "11:30", 20.0)]}
+        art.merge_intraday(art.parse_intraday(feed3)[0])
+        n = len(calls["buys"])
+        await art.run_pass(today, at(11, 32), sessions)
+        rows_log = [json.loads(x) for x in sq.FLAGS_PATH().read_text().strip().splitlines()]
+        check("intraday shadow: logged, nothing bought", len(calls["buys"]) == n and any(x.get("symbol") == "SH1" and x.get("why_not") == "shadow" for x in rows_log))
+        # the late-session cut-off and the daily cap
+        os.environ["FORMULA"] = "artemis_id"
+        os.environ["ARTEMIS_MAX_NEW_PER_DAY"] = "3"
+        feed4 = {"intraday": [r("artemis", "K%d" % i, "15:10", 20.0) for i in range(4)]}
+        art.merge_intraday(art.parse_intraday(feed4)[0])
+        n = len(calls["buys"])
+        await art.run_pass(today, at(15, 35), sessions)
+        check("intraday: no entries in the last 30 minutes", len(calls["buys"]) == n)
+        await art.run_pass(today, at(15, 12), sessions)
+        check("intraday: the daily cap (3, 2 already used) allows one more", len(calls["buys"]) - n == 1, str(calls["buys"][n:]))
+        # exit: sold on its exit date, reason named, Ares scoring ignores the rows
+        os.environ["FORMULA"] = "old"
+        sq._RUN["last_live_check"] = 0.0
+        ns = len(calls["sells"])
+        dd = ex_expected
+        await sq._exit_pass(dd, datetime(int(dd[:4]), int(dd[5:7]), int(dd[8:10]), 15, 57, tzinfo=et), sessions)
+        check("intraday positions are sold on their exit date", len(calls["sells"]) - ns >= 4 and {"artemis_id_exit", "beacon_id_exit"} <= {k.get("reason") for k in calls["ledger"]}, str([k.get("reason") for k in calls["ledger"]]))
+        check("Ares outcome scoring ignores the intraday rows", all(not str(x.get("formula", "")).endswith(("artemis_id", "beacon_id")) and x.get("formula") not in ("artemis_id", "beacon_id") for x in sq.read_flag_rows()))
+
+    asyncio.run(run())
+    for k in ("FORMULA", "ARTEMIS_MAX_NEW_PER_DAY"):
+        os.environ.pop(k, None)
+
+
+def _scan_base(n=220, **over):
+    """A base of n names, all with last close 100 and b5 100: the tests then steer the ranks through s, a, q, f, g and the prices."""
+    rows = [dict(t="T%04d" % i, l=100.0, b5=100.0, b21=100.0, s=50.0, a=50.0, q=0, f=50.0, g=100) for i in range(n)]
+    base = dict(version="fwd3-id-base-1", base_date="2026-12-01", sv_asof="2026-12-01", spy_max251=600.0, spy_asof="2026-12-01",
+                f13_from=None, f13_to=None, rows=rows)
+    base.update(over)
+    return base
+
+
+def test_artemis_scan(sq):
+    from datetime import date
+    from backend import artemis as art
+    from backend import artemis_scan as sc
+    check("numpy is available for the scan", sc.np is not None)
+    if sc.np is None:
+        return
+    # base validation
+    good = _scan_base()
+    check("a good base validates", len(sc.validate_base(good)["rows"]) == 220)
+    for bad, why in ((dict(good, version="x"), "version"), (dict(good, rows=[dict(good["rows"][0], l=-1)]), "negative l"),
+                     (dict(good, rows=[dict(good["rows"][0], q=2)]), "q"), (dict(good, base_date="2026/12/01"), "date"),
+                     (dict(good, rows=[dict(good["rows"][0], s=101)]), "rank range"), (dict(good, rows=[dict(good["rows"][0], t="bad sym")]), "ticker")):
+        try:
+            sc.validate_base(bad)
+            check("bad base refused: " + why, False)
+        except ValueError:
+            check("bad base refused: " + why, True)
+    sd = date(2026, 12, 2)
+    ids = lambda res, key="artemis": sorted(f["ticker"] for f in res["flagged"] if f[key])
+    # 1. the member that needs no live price: both static ranks low
+    b = _scan_base()
+    for i in range(5):
+        b["rows"][i]["s"], b["rows"][i]["a"] = 10.0, 10.0
+    px = {r["t"]: 100.0 for r in b["rows"]}
+    res = sc.compute_cycle(sc.validate_base(b), px, sd, None)
+    check("static-rank member flags 5 names, Beacon the same while the extra rule is closed", ids(res) == ["T0000", "T0001", "T0002", "T0003", "T0004"] and ids(res, "beacon") == ids(res), str(ids(res)))
+    check("the member name is recorded", all(f["members"] == ["L2"] for f in res["flagged"]))
+    # 2. the weak-market member: needs a weak market AND a low live return rank AND a low static rank
+    b = _scan_base()
+    for i in (0, 1, 2, 3, 100, 101, 102, 103):
+        b["rows"][i]["s"] = 5.0
+    px = {r["t"]: 100.0 * (0.90 + 0.0003 * i) for i, r in enumerate(b["rows"])}
+    res = sc.compute_cycle(sc.validate_base(b), px, sd, None)
+    check("weak market detected from the median return", res["ws"] is True and res["med5"] < -0.03)
+    check("weak market: only the low-rank names with a low static rank flag", ids(res) == ["T0000", "T0001", "T0002", "T0003"], str(ids(res)))
+    px_up = {r["t"]: 100.0 * (1.02 + 0.0003 * i) for i, r in enumerate(b["rows"])}
+    res = sc.compute_cycle(sc.validate_base(b), px_up, sd, None)
+    check("calm market: the same names do not flag", res["ws"] is False and ids(res) == [])
+    # 3. the market-drawdown member needs SPY 10% below its high, a quiet name and a low 21-day rank
+    b = _scan_base()
+    for i in (0, 1, 2, 3, 100):
+        b["rows"][i]["q"] = 1
+    px = {r["t"]: 100.0 * (1.0 + 0.0002 * i) for i, r in enumerate(b["rows"])}
+    res = sc.compute_cycle(sc.validate_base(b), px, sd, 520.0)
+    check("SPY drawdown on: quiet low-rank names flag", res["dd_on"] is True and ids(res) == ["T0000", "T0001", "T0002", "T0003"], str(ids(res)) + str(res["dd"]))
+    res = sc.compute_cycle(sc.validate_base(b), px, sd, 590.0)
+    check("SPY only 1.7% below its high: no flags", res["dd_on"] is False and ids(res) == [])
+    res = sc.compute_cycle(sc.validate_base(b), px, sd, None)
+    check("no SPY price: that member stays off", res["dd_on"] is False and ids(res) == [])
+    res = sc.compute_cycle(sc.validate_base(dict(b, spy_asof="2026-11-20")), px, sd, 520.0)
+    check("SPY history more than 5 days old: that member stays off", res["dd_on"] is False)
+    # 4. the Beacon-only member needs its window open
+    b = _scan_base(f13_from="2026-08-16", f13_to="2026-12-20")
+    for i in (0, 1, 2, 3):
+        b["rows"][i]["f"] = 5.0
+    px = {r["t"]: 100.0 * (1.0 + 0.0002 * i) for i, r in enumerate(b["rows"])}
+    res = sc.compute_cycle(sc.validate_base(b), px, sd, None)
+    check("window open: Beacon flags the extra names, Artemis none", res["f13_ok"] and ids(res, "beacon") == ["T0000", "T0001", "T0002", "T0003"] and ids(res) == [], str(ids(res, "beacon")))
+    res = sc.compute_cycle(sc.validate_base(dict(b, f13_to="2026-11-28")), px, sd, None)
+    check("window closed: Beacon equals Artemis (nothing)", not res["f13_ok"] and res["flagged"] == [])
+    rws = sc.rows_from_cycle(sc.compute_cycle(sc.validate_base(b), px, sd, None), 600)
+    check("Beacon-only names produce a beacon row and no artemis row", sorted((r["list"], r["symbol"]) for r in rws) == [("beacon", "T0000"), ("beacon", "T0001"), ("beacon", "T0002"), ("beacon", "T0003")])
+    # 5. price guards
+    b = _scan_base()
+    px = {r["t"]: 100.0 for r in b["rows"]}
+    half = {t: p for i, (t, p) in enumerate(px.items()) if i < 100}
+    check("under 85% priced: cycle skipped", sc.compute_cycle(sc.validate_base(b), half, sd, None)["status"] == "too_few_prices")
+    px2 = dict(px, T0000=250.0, T0001=-3.0)
+    res = sc.compute_cycle(sc.validate_base(b), px2, sd, None)
+    check("a 2.5x print and a negative price are left out", res["status"] == "ok" and res["n_valid"] == 218)
+    # 6. base storage: a newer base is never replaced by an older one
+    tmp = tempfile.mkdtemp()
+    sq.data_dir = lambda: __import__("pathlib").Path(tmp)
+    sq._STATE_CACHE.update(mtime=None, path=None, data=None)
+    check("store base", "stored" in sc.store_base(_scan_base(base_date="2026-12-01")) and sc.load_base()["base_date"] == "2026-12-01")
+    check("an older base does not replace it", "ignored" in sc.store_base(_scan_base(base_date="2026-11-27")) and sc.load_base()["base_date"] == "2026-12-01")
+    check("a newer one does", "stored" in sc.store_base({"base": _scan_base(base_date="2026-12-02")}) and sc.load_base()["base_date"] == "2026-12-02")
+    sc.store_base(_scan_base(base_date="2026-12-01"), "t") if False else None
+    check("which base is wanted: last night's in the session, tonight's after the evening push",
+          sc._need_base_date("2026-12-02", datetime(2026, 12, 2, 9, 0, tzinfo=sq.ET), sessions_for_need()) == "2026-12-01"
+          and sc._need_base_date("2026-12-02", datetime(2026, 12, 2, 19, 40, tzinfo=sq.ET), sessions_for_need()) == "2026-12-02"
+          and sc._need_base_date("2026-12-05", datetime(2026, 12, 5, 9, 0, tzinfo=sq.ET), sessions_for_need()) is None)
+
+    # 7. end to end: the scan stores rows, the intraday pass buys them, repeats do nothing
+    tmp = tempfile.mkdtemp()
+    sq.data_dir = lambda: __import__("pathlib").Path(tmp)
+    calls = {"buys": [], "sells": []}
+    ex = types.ModuleType("backend.execution")
+
+    async def place_market_buy(sym, qty, *a, **k):
+        assert sq.SCOUTTIQ_CTX.get()
+        calls["buys"].append((sym, qty))
+        return "oid-" + sym, 100.0
+
+    async def get_latest_price(sym):
+        return 100.0
+
+    async def _buy_risk_check(sym, qty, px):
+        return True, "ok", float(qty)
+
+    async def _get_open_positions():
+        return [{"symbol": s_, "qty": str(p_["qty"]), "unrealized_plpc": "0.0"} for s_, p_ in sq.load_state()["positions"].items()]
+
+    ex.place_market_buy, ex.get_latest_price, ex._get_open_positions, ex._buy_risk_check = place_market_buy, get_latest_price, _get_open_positions, _buy_risk_check
+    ex.place_market_sell = lambda *a, **k: None
+    led = types.ModuleType("backend.services.trade_ledger_service")
+    led.load_ledger = lambda: {}
+    led.add_entry = lambda ledger, **k: None
+    bot = types.ModuleType("backend.botv3")
+    bot.save_ledger = lambda l: None
+    bot.close_entry = lambda ledger, **k: None
+    for name, mod in (("backend.execution", ex), ("backend.services.trade_ledger_service", led), ("backend.botv3", bot)):
+        sys.modules[name] = mod
+    sq._STATE_CACHE.update(mtime=None, path=None, data=None)
+    sessions = sq.weekday_sessions(datetime(2026, 11, 1).date(), datetime(2027, 1, 31).date())
+    today = "2026-12-02"
+    sq._today_et = lambda: today
+    b = _scan_base(base_date="2026-12-01")
+    for i in range(5):
+        b["rows"][i]["s"], b["rows"][i]["a"] = 10.0, 10.0
+    sc.store_base(b)
+    fetched = {"n": 0}
+
+    async def fake_prices(symbols, day, feed):
+        fetched["n"] += 1
+        return {t: (100.0, day) for t in symbols}
+    sq.fetch_prices = fake_prices
+    at = lambda h, m: datetime(2026, 12, 2, h, m, tzinfo=sq.ET)
+
+    async def run():
+        os.environ["FORMULA"] = "artemis_id"
+        os.environ["ARTEMIS_BASE_SOURCE"] = "url"            # these tests use a stored base: the bot must not try to build one
+        sc._SC["last"] = 0.0
+        await art.run_pass(today, at(9, 20), sessions)
+        check("scan: nothing before 09:35", fetched["n"] == 0 and calls["buys"] == [])
+        await art.run_pass(today, at(9, 40), sessions)
+        names = sorted(x[0] for x in calls["buys"])
+        check("scan then intraday pass: the 5 flagged names are bought", names == ["T0000", "T0001", "T0002", "T0003", "T0004"], str(calls["buys"]))
+        rows = art.load_store()["intraday"][today]
+        check("rows stored (each name on both lists, as the site records them) with the scan time and the live price",
+              len(rows) == 10 and sum(1 for r in rows if r["list"] == "artemis") == 5 and all(r["minute"] == 9 * 60 + 40 and r["price"] == 100.0 for r in rows))
+        n = fetched["n"]
+        await art.run_pass(today, at(9, 45), sessions)
+        check("no second scan inside the interval", fetched["n"] == n)
+        sc._SC["last"] = 0.0
+        await art.run_pass(today, at(10, 0), sessions)
+        check("a later scan with the same flags adds no rows and buys nothing", len(art.load_store()["intraday"][today]) == 10 and len(calls["buys"]) == 5)
+        cyc = [json.loads(x) for x in sc.CYCLES_PATH().read_text().strip().splitlines()]
+        check("each scan is logged", len(cyc) == 2 and cyc[0]["status"] == "ok" and cyc[0]["n_artemis"] == 5 and cyc[0]["n_new"] == 10 and cyc[1]["n_new"] == 0, str(cyc))
+        # source=feed: the bot does not scan
+        os.environ["ARTEMIS_ID_SOURCE"] = "feed"
+        sc._SC["last"] = 0.0
+        n = fetched["n"]
+        await art.run_pass(today, at(10, 30), sessions)
+        check("ARTEMIS_ID_SOURCE=feed: no own scan", fetched["n"] == n)
+        del os.environ["ARTEMIS_ID_SOURCE"]
+        # a stale base is not used
+        sc.store_base(_scan_base(base_date="2026-12-06"), "t")
+        old = sc.load_base()
+        sq._write_json(sc.BASE_PATH(), {"fetched_at": "x", "source": "t", "base": dict(old, base_date="2026-11-20")})
+        sc._SC["last"] = 0.0
+        n = fetched["n"]
+        await art.run_pass(today, at(11, 0), sessions)
+        cyc = [json.loads(x) for x in sc.CYCLES_PATH().read_text().strip().splitlines()]
+        check("a base older than 4 days is skipped, not used", fetched["n"] == n and cyc[-1]["status"] == "stale_base", str(cyc[-1]))
+        # no FORMULA with an intraday name: the scan never runs
+        os.environ["FORMULA"] = "ares"
+        sc._SC["last"] = 0.0
+        n = fetched["n"]
+        await art.run_pass(today, at(11, 30), sessions)
+        check("FORMULA without an intraday name: no scan", fetched["n"] == n)
+        os.environ.pop("FORMULA", None)
+
+    asyncio.run(run())
+    for k in ("FORMULA", "ARTEMIS_ID_SOURCE", "ARTEMIS_BASE_SOURCE"):
+        os.environ.pop(k, None)
+
+
+def _mini_zip(path):
+    """A tiny SEC data-set zip: one company with a 10-K and a 10-Q, plus every kind of row the filters must drop."""
+    import zipfile
+    sub = ["adsh\tcik\tname\tform\tperiod\tfy\tfp\tfiled",
+           "A1\t0000001001\tCo\t10-K\t20251231\t2025\tFY\t20260220",
+           "A2\t0000001001\tCo\t10-Q\t20260331\t2026\tQ1\t20260505",
+           "A3\t0000001001\tCo\t10-K/A\t20251231\t2025\tFY\t20260301",
+           "A4\t0000001001\tCo\t8-K\t20260331\t2026\tQ1\t20260306",
+           "A5\t0000001002\tOther\t10-Q\t20260331\t2026\tQ1\t20260505",
+           "A6\t0000001003\tNoNI\t10-Q\t20260331\t2026\tQ1\t20260506"]
+    row = lambda a, tag, dd, q, uom, v, co="": "\t".join([a, tag, "v", co, dd, str(q), uom, str(v), ""])
+    num = ["adsh\ttag\tversion\tcoreg\tddate\tqtrs\tuom\tvalue\tfootnote",
+           row("A1", "NetIncomeLoss", "20251231", 4, "USD", 100), row("A1", "NetCashProvidedByUsedInOperatingActivities", "20251231", 4, "USD", 60),
+           row("A1", "ProfitLoss", "20251231", 4, "USD", 100),
+           row("A1", "Assets", "20251231", 0, "USD", 1000), row("A1", "Assets", "20241231", 0, "USD", 800),
+           row("A1", "Assets", "20251231", 0, "USD", 999),                              # duplicate: first row wins
+           row("A1", "Assets", "20251231", 0, "USD", 5, co="ZZZ"),                      # co-registrant row: dropped
+           row("A1", "Assets", "20230630", 0, "USD", 7),                                # gap of 2.5 years: dropped
+           row("A1", "Assets", "20251231", 0, "EUR", 8),                                # wrong unit: dropped
+           row("A2", "ProfitLoss", "20260331", 1, "USD", 30), row("A2", "ProfitLoss", "20250331", 1, "USD", 20),     # only the second NI variant exists
+           row("A2", "NetCashProvidedByUsedInOperatingActivities", "20260331", 1, "USD", 10), row("A2", "NetCashProvidedByUsedInOperatingActivities", "20250331", 1, "USD", 5),
+           row("A2", "Assets", "20260331", 0, "USD", 1100), row("A2", "Assets", "20250331", 0, "USD", 900),
+           row("A3", "NetIncomeLoss", "20251231", 4, "USD", 1), row("A4", "NetIncomeLoss", "20260331", 1, "USD", 1),
+           row("A5", "Revenues", "20260331", 1, "USD", 10),                             # a filing with only a revenue row: known, accruals NaN
+           row("A6", "SomethingElse", "20260331", 1, "USD", 10)]
+    z = zipfile.ZipFile(path, "w")
+    z.writestr("sub.txt", "\n".join(sub) + "\n")
+    z.writestr("num.txt", "\n".join(num) + "\n")
+    z.close()
+
+
+def test_artemis_base(sq):
+    import math
+    import tempfile
+    from datetime import date, datetime
+    from backend import artemis_base as ab
+    from backend import artemis_scan as sc
+    np = ab.np
+    check("artemis_base: numpy is available", np is not None)
+    if np is None:
+        return
+    # the base source
+    check("source: nothing set -> the bot builds its own", ab.source() == "self")
+    os.environ["ARTEMIS_BASE_URL"] = "https://x.invalid/b"
+    check("source: a URL alone keeps the download behaviour", ab.source() == "url")
+    os.environ["ARTEMIS_BASE_SOURCE"] = "self"
+    check("source: ARTEMIS_BASE_SOURCE=self wins over a URL", ab.source() == "self")
+    os.environ["ARTEMIS_BASE_SOURCE"] = "nonsense"
+    check("source: junk falls back to the URL rule", ab.source() == "url")
+    for k in ("ARTEMIS_BASE_URL", "ARTEMIS_BASE_SOURCE"):
+        os.environ.pop(k, None)
+    # ranks with ties
+    x = [float(i) for i in range(60)] + [10.0]
+    r = ab.pct_avg(x)
+    check("pct_avg: ties share the average rank (not rounded)", abs(r[10] - 11.5 / 61 * 100) < 1e-9 and abs(r[60] - r[10]) < 1e-12 and abs(r[0] - 100 / 61) < 1e-9)
+    check("pct_avg: 50 values or fewer -> no ranks", not np.isfinite(ab.pct_avg(np.arange(50.0))).any())
+    # FINRA file
+    sv = ab.parse_sv(b"Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n20261201|aaa|600|0|1000|N\n20261201|BBB|x|0|10|N\n20261201|CCC|5|0|60000|Q\n")
+    check("FINRA parse: upper-cases symbols, drops bad numbers", sv == {"AAA": (600.0, 1000.0), "CCC": (5.0, 60000.0)}, str(sv))
+    try:
+        ab.parse_sv(b"a|b\n1|2\n")
+        check("FINRA parse: unknown columns are refused", False)
+    except ValueError:
+        check("FINRA parse: unknown columns are refused", True)
+    cal = ["2026-11-24", "2026-11-25", "2026-11-27", "2026-11-30", "2026-12-01"]
+    have = {"2026-12-01", "2026-11-30", "2026-11-27", "2026-11-25", "2026-11-24"}
+    got = ab.sv_days("2026-12-01", cal, lambda d: {"X": (1.0, 2.0)} if d in have else None)
+    check("sv_days: the 5 newest available files up to the base date", sorted(got) == sorted(have))
+    got = ab.sv_days("2026-12-01", cal, lambda d: None if d == "2026-12-01" else {"X": (1.0, 2.0)})
+    check("sv_days: an unpublished base-date file is skipped, older ones used", "2026-12-01" not in got and len(got) == 4)
+    # SEC data set -> filings and accruals
+    with tempfile.TemporaryDirectory() as td:
+        zp = os.path.join(td, "m.zip")
+        _mini_zip(zp)
+        filings, vals = ab.condense_zip(zp, None)
+    check("condense: only 10-K / 10-Q filings with a kept number (the 10-K/A, the 8-K and the other-tag filing are out)",
+          sorted(filings) == ["A1", "A2", "A5"], str(sorted(filings)))
+    v1 = {(a, t, w, q): v for a, t, w, q, v in vals}
+    check("condense: first row wins; co-registrant, far-away dates and wrong units are dropped",
+          v1.get(("A1", "Assets", "cur", 0)) == 1000.0 and v1.get(("A1", "Assets", "pri", 0)) == 800.0 and len(v1) == 11, str(len(v1)))
+    rows = ab.accr_rows(filings, vals, "1900-01-01")
+    byf = {(c, f): a for c, f, a in rows}
+    check("accruals, 10-K: (net income - operating cash flow) / average assets = (100-60)/900", abs(byf[("1001", "2026-02-20")] - 40 / 900) < 1e-12, str(byf))
+    check("accruals, 10-Q: trailing 12 months = annual + this year to date - last year to date, second net-income tag used when the first is absent",
+          abs(byf[("1001", "2026-05-05")] - (110 - 65) / 1000) < 1e-12, str(byf))
+    q10 = [(c, f, a) for c, f, a in rows if c == "1001" and f == "2026-05-05"]
+    check("accruals, 10-Q value", len(q10) == 1 and abs(q10[0][2] - 45 / 1000) < 1e-12, str(q10))
+    check("accruals: a filing with no usable numbers is kept as NaN (it hides an older filing)", any(c == "1002" and not math.isfinite(a) for c, f, a in rows))
+    check("accruals: `since` drops older filings", len(ab.accr_rows(filings, vals, "2026-04-01")) == 2)
+    lst = [("2026-08-05", 0.1), ("2026-11-30", 0.2)]
+    check("accr_of: latest filing strictly before the date", ab.accr_of(lst, "2026-12-01")[0] == 0.2 and ab.accr_of(lst, "2026-11-30")[0] == 0.1)
+    check("accr_of: a filing on the date itself is not used", ab.accr_of([("2026-12-01", 0.9)], "2026-12-01")[1] is None)
+    check("accr_of: older than 140 days -> missing", not math.isfinite(ab.accr_of([("2026-01-05", 0.3)], "2026-12-01")[0]) and ab.accr_of([("2026-07-15", 0.3)], "2026-12-01")[0] == 0.3)
+    check("accr_by_ticker: every ticker of a CIK gets the filing", ab.accr_by_ticker([("1001", "2026-02-20", 0.5)], {"1001": ["AAA", "AAB"]}) == {"AAA": [("2026-02-20", 0.5)], "AAB": [("2026-02-20", 0.5)]})
+    check("quarters_between", ab.quarters_between(date(2025, 8, 1), date(2026, 2, 1)) == ["2025q3", "2025q4", "2026q1"])
+    # SEC submissions
+    js = {"sic": "3571", "filings": {"recent": {"form": ["8-K", "8-K", "8-K/A", "10-Q", "8-K", "8-K", "8-K"],
+                                                  "filingDate": ["2026-11-01", "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-01-01", "2026-11-06"],
+                                                  "items": ["2.02,9.01", "5.02", "5.02", "", "2.02,7.01", "5.02", ""]}}}
+    rec = ab.parse_company(js, "2026-03-01")
+    check("parse_company: original 8-Ks with an item other than 2.02 / 9.01, newer than `since`", rec == {"sic": "3571", "ne8k": ["2026-11-02", "2026-11-05"]}, str(rec))
+    check("sic3_of", ab.sic3_of("3571") == 357 and ab.sic3_of("") == -1 and ab.sic3_of("abc") == -1 and ab.sic3_of("12345") == -1)
+    # the quiet window
+    cal2 = sq.weekday_sessions(date(2025, 12, 1), date(2026, 12, 31))
+    nxt = "2026-12-02"
+    lo, hi = ab.quiet_window(cal2, nxt)
+    check("quiet_window: 126 sessions back through the day before", hi == cal2[cal2.index(nxt) - 1] and lo == cal2[cal2.index(nxt) - 126])
+    # compute_base
+    n = 120
+    U = ["N%03d" % i for i in range(n)]
+    cands = [dict(t=u, l=100.0, b5=99.0, b21=98.0) for u in U]
+    cands[5]["b21"] = None
+    svd = {d: {u: (float(100 + i), 100000.0) for i, u in enumerate(U)} for d in ("2026-11-24", "2026-11-25", "2026-11-27", "2026-11-30", "2026-12-01")}
+    svd["2026-11-24"]["N000"] = (999.0, 10.0)                  # one thin day: ignored for that name, 4 days remain
+    accr = {u: [("2026-10-01", float(i))] for i, u in enumerate(U)}
+    accr["N001"] = [("2026-12-02", -9.0)]                      # filed on the session date: unknown
+    accr["N002"] = [("2026-01-05", -9.0)]                      # too old
+    ne = {"N010": [lo], "N011": [hi], "N012": [cal2[cal2.index(lo) - 1]], "N013": [nxt]}
+    dates = ["2025-01-%02d" % 1] * 0 + ["d%03d" % i for i in range(300)]
+    spy = ([("2026-%02d" % 1) + "-%02d" % 1] * 0 + ["2026-09-%02d" % 1] * 0 + ["2026-%03d" % i for i in range(300)], [float(100 + i % 7) for i in range(300)])
+    spy_d = [(date(2025, 1, 1).toordinal() + i) for i in range(300)]
+    spy = ([date.fromordinal(o).isoformat() for o in spy_d], [float(100 + i % 7) for i in range(300)])
+    base = ab.compute_base(spy[0][-1], nxt, cands, svd, accr, ne, {"N000": 357}, spy, (lo, hi), "now")
+    sc.validate_base(base)
+    rows = {r["t"]: r for r in base["rows"]}
+    check("compute_base: a base the scan accepts, one row per name, 13F left empty",
+          len(rows) == n and all(r["f"] is None for r in rows.values()) and base["f13_from"] is None and base["sv_days"] == 5)
+    check("compute_base: short-volume rank 0 for the lowest ratio, 100 for the highest, rising in between",
+          rows["N000"]["s"] == 0.0 and rows["N119"]["s"] == 100.0 and rows["N060"]["s"] == round(60 / 119 * 100))
+    check("compute_base: a thin day (total below 50,000) is ignored per name, the other 4 days still count", rows["N000"]["s"] is not None)
+    check("compute_base: accruals rank among the names (filing on the session date and one older than 140 days are missing)",
+          rows["N001"]["a"] is None and rows["N002"]["a"] is None and rows["N003"]["a"] is not None and rows["N004"]["a"] > rows["N003"]["a"])
+    check("compute_base: quiet flag by window (first and last day of the window -> not quiet, one day earlier or after -> quiet)",
+          rows["N010"]["q"] == 0 and rows["N011"]["q"] == 0 and rows["N012"]["q"] == 1 and rows["N013"]["q"] == 1 and rows["N014"]["q"] == 1)
+    check("compute_base: industry group and a missing 21-session close", rows["N000"]["g"] == 357 and rows["N001"]["g"] == -1 and rows["N005"]["b21"] is None)
+    check("compute_base: SPY high of the last 251 closes", base["spy_max251"] == max(spy[1][-251:]) and base["spy_asof"] == spy[0][-1])
+    check("compute_base: SPY history under 251 closes -> no high", ab.compute_base(spy[0][-1], nxt, cands, svd, accr, ne, {}, (spy[0][:100], spy[1][:100]), (lo, hi))["spy_max251"] is None)
+    sv3 = {d: v for d, v in list(svd.items())[:2]}
+    check("compute_base: fewer than 3 short-volume days -> no short-volume ranks", all(r["s"] is None for r in ab.compute_base(spy[0][-1], nxt, cands, sv3, accr, ne, {}, spy, (lo, hi))["rows"]))
+    # the liquid list
+    bars = {}
+    mk = lambda last, vol, n_=30, close=50.0: [("2026-11-%02d" % (i + 1) if i < 30 else "x", close, vol) for i in range(n_ - 1)] + [(last, close, vol)]
+    for i in range(10):
+        bars["L%02d" % i] = mk("2026-12-01", 1_000_000 * (i + 1))
+    bars["LOWP"] = mk("2026-12-01", 5_000_000, close=2.0)
+    bars["THIN"] = mk("2026-12-01", 100)
+    bars["OLD"] = mk("2026-11-30", 5_000_000)
+    bars["SHORT"] = mk("2026-12-01", 5_000_000, n_=10)
+    bars["NOCIK"] = mk("2026-12-01", 5_000_000)
+    bars["SPLIT"] = mk("2026-12-01", 5_000_000)
+    bars["NOTRAD"] = mk("2026-12-01", 5_000_000)
+    tr = set(bars) - {"NOTRAD"}
+    t2c = {s: "1" for s in bars if s != "NOCIK"}
+    sel = ab.select_liquid(bars, "2026-12-01", tr, t2c, {"SPLIT"}, 4, 3.0, 1_000_000.0)
+    check("select_liquid: floors, bar count, last bar on the base date, SEC list, tradable list and split filter all apply; top N by dollar volume, alphabetical",
+          [c["t"] for c in sel] == ["L06", "L07", "L08", "L09"], str([c["t"] for c in sel]))
+    check("select_liquid: l, b5 and b21 are the last close and the closes 4 and 20 sessions earlier", sel[0]["l"] == 50.0 and sel[0]["b5"] == 50.0 and sel[0]["b21"] == 50.0)
+    # maybe_build gating (the build itself is replaced by a counter)
+    calls = {"n": 0}
+    real = ab.build_sync
+    ab.build_sync = lambda base_date, now_et=None: (calls.__setitem__("n", calls["n"] + 1) or "no base")
+    ss = sessions_for_need()
+    at = datetime(2026, 12, 2, 9, 40, tzinfo=sq.ET)
+    sq._guard_log = lambda *a, **k: None
+
+    async def go():
+        sc.BASE_PATH().unlink(missing_ok=True)
+        ab._RUN.update(running=False, last_try=0.0)
+        await ab.maybe_build("2026-12-02", at, ss)
+        check("maybe_build: no base yet -> one build for last night", calls["n"] == 1)
+        await ab.maybe_build("2026-12-02", at, ss)
+        check("maybe_build: not again inside 20 minutes", calls["n"] == 1)
+        sc.store_base(_scan_base(base_date="2026-12-01"))
+        ab._RUN["last_try"] = 0.0
+        await ab.maybe_build("2026-12-02", at, ss)
+        check("maybe_build: last night's base already held -> nothing to build", calls["n"] == 1)
+        await ab.maybe_build("2026-12-02", datetime(2026, 12, 2, 19, 40, tzinfo=sq.ET), ss)
+        check("maybe_build: after 19:35 ET tonight's base is due", calls["n"] == 2)
+        ab._RUN.update(running=True, last_try=0.0)
+        await ab.maybe_build("2026-12-02", datetime(2026, 12, 2, 19, 45, tzinfo=sq.ET), ss)
+        check("maybe_build: never two builds at once", calls["n"] == 2)
+        ab._RUN["running"] = False
+        await ab.maybe_build("2026-12-05", at, ss)                       # a non-session day
+        check("maybe_build: not on a day without a session", calls["n"] == 2)
+    asyncio.run(go())
+    ab.build_sync = real
+    ab._RUN.update(running=False, last_try=0.0)
+
+
+def test_artemis_build(sq):
+    """The whole nightly build with fake Alpaca, FINRA and SEC answers: wiring, units, file outputs, error messages."""
+    import types
+    from datetime import date, datetime, timedelta
+    from backend import artemis_base as ab
+    from backend import artemis_scan as sc
+    if ab.np is None:
+        return
+    base_date, nxt = "2026-12-01", "2026-12-02"
+    cal = sq.weekday_sessions(date(2026, 1, 1), date(2027, 1, 31))
+    n = 260
+    names = ["A%c%c" % (65 + i // 26, 65 + i % 26) for i in range(n)]
+    sess = [d for d in cal if d <= base_date]
+    mkbars = lambda i, n_=130: [(d, 20.0 + i % 50 + (k % 3), 100000.0 * (1 + i)) for k, d in enumerate(sess[-n_:])]
+    bars = {nm: mkbars(i) for i, nm in enumerate(names)}
+    spy = [(d, 500.0 + k % 9, 1e6) for k, d in enumerate(sess[-130:])]
+    # SPY needs 252 closes: give it a long fake history before the cal
+    spy = [((date(2026, 1, 1) - timedelta(days=300 - k)).isoformat(), 500.0 + k % 9, 1e6) for k in range(300)] + [b for b in spy if b[0] > "2026-01-01"]
+    calls = {"bars": [], "sec": []}
+
+    class FakeResp:
+        def __init__(self, js): self._js = js
+        def json(self): return self._js
+
+    class FakeSec:
+        gap, last, calls_n = 0.0, 0.0, 0
+        def __init__(self): self.calls = 0; self.c = None
+        def get(self, url):
+            self.calls += 1
+            calls["sec"].append(url)
+            if url.endswith("company_tickers.json"):
+                return FakeResp({str(i): {"ticker": nm, "cik_str": 5000 + i} for i, nm in enumerate(names)})
+            if "/submissions/CIK" in url:
+                k = int(url.split("CIK")[1][:10]) - 5000
+                return FakeResp({"sic": str(3000 + k), "filings": {"recent": {"form": ["8-K"], "filingDate": ["2026-11-20"], "items": ["5.02" if k % 4 == 0 else "2.02"]}}})
+            return None
+
+    cfg = types.ModuleType("backend.config")
+    cfg.load_tradable_equities = lambda: set(names) | {"SPY", "BAD1"}
+    old = (sq.fetch_calendar_sync, sq.fetch_daily_bars_sync, sq.fetch_splits_sync, sq.SecClient, ab.get_sv, ab.load_fsds, sys.modules.get("backend.config"))
+    sq.fetch_calendar_sync = lambda a, b: cal
+    sq.fetch_daily_bars_sync = lambda syms, st, en, feed: (calls["bars"].append((len(syms), feed)) or ({"SPY": spy} if list(syms) == ["SPY"] else {k: bars[k] for k in syms if k in bars}))
+    sq.fetch_splits_sync = lambda syms, a, b: {names[0]}
+    sq.SecClient = FakeSec
+    ab.get_sv = lambda d, client: {nm: (30000.0 + 1000.0 * (i % 17), 100000.0) for i, nm in enumerate(names)}
+    z = {}
+    def fake_fsds(sec, ciks, today, max_age_days=7):
+        flings = {"F%d" % i: [str(5000 + i), "10-K", "2026-10-20", "2026-06-30", "FY"] for i in range(n)}
+        vl = []
+        for i in range(n):
+            vl += [["F%d" % i, "NetIncomeLoss", "cur", 4, 100.0 + i], ["F%d" % i, CFO_TAG, "cur", 4, 50.0], ["F%d" % i, "Assets", "cur", 0, 1000.0], ["F%d" % i, "Assets", "pri", 0, 900.0]]
+        return flings, vl, {"quarters": ["2026q1"], "missing": []}
+    CFO_TAG = "NetCashProvidedByUsedInOperatingActivities"
+    ab.load_fsds = fake_fsds
+    sys.modules["backend.config"] = cfg
+    os.environ["ARTEMIS_BASE_NAMES"] = "220"
+    try:
+        sc.BASE_PATH().unlink(missing_ok=True)
+        msg = ab.build_sync(base_date, datetime(2026, 12, 1, 20, 0, tzinfo=sq.ET))
+        check("build_sync: stores a base", msg.startswith("base 2026-12-01 stored"), msg)
+        b = sc.load_base()
+        check("build_sync: the 220 most liquid eligible names (the split name and non-SEC / non-tradable symbols are out)",
+              b is not None and len(b["rows"]) == 220 and "AAA" not in {r["t"] for r in b["rows"]} and "SPY" not in {r["t"] for r in b["rows"]}, str(None if not b else len(b["rows"])))
+        check("build_sync: short volume, accruals and industry present, SPY high set, 13F empty",
+              b and all(r["s"] is not None and r["a"] is not None and 300 <= r["g"] <= 330 for r in b["rows"]) and b["spy_max251"] is not None and b["f13_from"] is None)
+        check("build_sync: quiet flag follows the 8-K records (an original non-earnings 8-K in the window -> not quiet)",
+              b and {r["q"] for r in b["rows"]} == {0, 1})
+        info = sq._read_json(ab.INFO_PATH(), {})
+        check("build_sync: the build summary file is written", info.get("names") == 220 and info.get("with_accruals") == 220 and info.get("split_source") == "alpaca" and info.get("sv_days") == 5, str(info))
+        check("build_sync: bars asked for the SEC-listed tradable names with the bot's feed", calls["bars"][0][0] == n and calls["bars"][0][1] == "sip", str(calls["bars"][:2]))
+        # the scan can use it: one cycle over the stored base
+        from datetime import date as _d
+        res = sc.compute_cycle(b, {r["t"]: r["l"] for r in b["rows"]}, _d(2026, 12, 2), 500.0)
+        check("the scan accepts the self-built base", res["status"] == "ok" and res["n_valid"] == 220, str(res["status"]))
+        # failure messages instead of a crash
+        sq.fetch_calendar_sync = lambda a, b: []
+        check("build_sync: calendar unavailable -> a message, not a crash", ab.build_sync(base_date, datetime(2026, 12, 1, 20, 0, tzinfo=sq.ET)) == "calendar unavailable")
+        sq.fetch_calendar_sync = lambda a, b: cal
+        check("build_sync: not a trading day", "not a trading day" in ab.build_sync("2026-11-28", datetime(2026, 12, 1, 20, 0, tzinfo=sq.ET)))
+        ab.get_sv = lambda d, client: None
+        check("build_sync: FINRA file for tonight not out yet (before 22:00 ET) -> wait", ab.build_sync(base_date, datetime(2026, 12, 1, 19, 40, tzinfo=sq.ET)).startswith("waiting"))
+        check("build_sync: no FINRA files at all -> message", "FINRA" in ab.build_sync(base_date, datetime(2026, 12, 1, 22, 30, tzinfo=sq.ET)))
+        ab.get_sv = lambda d, client: {nm: (30000.0, 100000.0) for nm in names}
+        os.environ["ARTEMIS_BASE_NAMES"] = "150"
+        bars_small = {k: bars[k] for k in names[:100]}
+        sq.fetch_daily_bars_sync = lambda syms, st, en, feed: ({"SPY": spy} if list(syms) == ["SPY"] else {k: bars_small[k] for k in syms if k in bars_small})
+        check("build_sync: too few eligible names -> message", "eligible names" in ab.build_sync(base_date, datetime(2026, 12, 1, 22, 30, tzinfo=sq.ET)))
+    finally:
+        (sq.fetch_calendar_sync, sq.fetch_daily_bars_sync, sq.fetch_splits_sync, sq.SecClient, ab.get_sv, ab.load_fsds, oldcfg) = old
+        if oldcfg is None:
+            sys.modules.pop("backend.config", None)
+        else:
+            sys.modules["backend.config"] = oldcfg
+        os.environ.pop("ARTEMIS_BASE_NAMES", None)
+
+
+def sessions_for_need():
+    return ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]
+
+
 def run() -> int:
     from backend import scouttiq as sq
     # The checks assume the code defaults (hold 5, no shorts, ...). A bot container sets its own SCOUTTIQ_* variables (hold 7,
     # shorts allowed, ...), which would make correct code "fail". Run on a clean slate and put the container's values back after.
-    saved_env = {k: v for k, v in os.environ.items() if k.startswith("SCOUTTIQ_")}
+    mine = lambda k: k.startswith(("SCOUTTIQ_", "ARTEMIS_", "BEACON_")) or k == "FORMULA"
+    saved_env = {k: v for k, v in os.environ.items() if mine(k)}
     for k in saved_env:
         del os.environ[k]
     try:
         return _run_all(sq)
     finally:
-        for k in [k for k in os.environ if k.startswith("SCOUTTIQ_")]:
+        for k in [k for k in os.environ if mine(k)]:
             del os.environ[k]
         os.environ.update(saved_env)
 
 
 def _run_all(sq) -> int:
-    for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_price, test_guard_and_flow):
+    for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_price, test_guard_and_flow, test_formula, test_artemis_feed, test_artemis_flow, test_artemis_intraday, test_artemis_scan, test_artemis_base, test_artemis_build):
         try:
             fn(sq)
         except Exception as exc:
