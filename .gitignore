@@ -34,3 +34,8 @@ node_modules/
 frontend/node_modules/
 .next/
 frontend/.next/
+artemis_*.json
+artemis_*.jsonl
+artemis_finra/
+artemis_fsds/
+scouttiq_*.json*
