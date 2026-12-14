@@ -1265,6 +1265,12 @@ async def _exit_pass(today: str, now_et: datetime, sessions: list[str]) -> None:
                                      "reason": "pending_never_filled"})
             continue
         if live is not None and sym not in live:
+            try:
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(pos["ts"])).total_seconds()
+            except Exception:
+                age = None
+            if age is not None and age < _env_i("SCOUTTIQ_FILL_GRACE_SEC", 900):
+                continue                                            # a market buy placed at the open may still be filling, or the broker's list lags: never drop a position that young
             logger.info("SCOUTTIQ position %s no longer at broker: dropping from state", sym)
             st["positions"].pop(sym, None)
             changed = True

@@ -1568,6 +1568,56 @@ def test_artemis_eod(sq):
     os.environ.pop("FORMULA", None)
 
 
+def test_exit_grace(sq):
+    """A just-bought position must survive an exit pass that runs before the broker lists it (the COGT / HPE release bug)."""
+    import types
+    from datetime import timezone
+    tmp = tempfile.mkdtemp()
+    os.environ["DATA_DIR"] = tmp
+    sq.data_dir = lambda: __import__("pathlib").Path(tmp)
+    sq._STATE_CACHE.update(mtime=None, path=None, data=None)
+    live = []
+    ex = types.ModuleType("backend.execution")
+    async def _get_open_positions():
+        return list(live)
+    async def place_market_sell(sym, qty):
+        return "sell-" + sym
+    ex._get_open_positions, ex.place_market_sell = _get_open_positions, place_market_sell
+    sys.modules["backend.execution"] = ex
+    now = datetime.now(timezone.utc)
+    young = (now - timedelta(seconds=45)).isoformat()
+    old = (now - timedelta(seconds=1800)).isoformat()
+    st = sq.load_state()
+    st["positions"] = {
+        "YNG": {"entry_date": "2026-12-14", "exit_date": "2027-01-14", "qty": 38, "state": "open", "formula": "artemis", "ts": young},
+        "OLD": {"entry_date": "2026-12-14", "exit_date": "2027-01-14", "qty": 38, "state": "open", "formula": "artemis", "ts": old},
+        "NOTS": {"entry_date": "2026-12-14", "exit_date": "2027-01-14", "qty": 38, "state": "open", "formula": "artemis"},
+        "HELD": {"entry_date": "2026-12-14", "exit_date": "2027-01-14", "qty": 5, "state": "open", "formula": "artemis", "ts": young},
+    }
+    sq.save_state(st)
+    live.append({"symbol": "HELD", "qty": "5", "unrealized_plpc": "0.0"})
+    at = datetime(2026, 12, 14, 9, 32, 10, tzinfo=sq.ET)
+    sq._RUN["last_live_check"] = 0.0
+    sq.stop_pct_override = None
+    os.environ["SCOUTTIQ_HARD_STOP_PCT"] = "1"                       # forces the broker check this pass
+    asyncio.run(sq._exit_pass("2026-12-14", at, ["2026-12-14", "2026-12-15"]))
+    os.environ.pop("SCOUTTIQ_HARD_STOP_PCT", None)
+    pos = sq.load_state()["positions"]
+    check("exit pass: a 45-second-old position the broker does not list yet is kept", "YNG" in pos, str(list(pos)))
+    check("exit pass: a position the broker lists is kept", "HELD" in pos)
+    check("exit pass: a 30-minute-old position that is really gone at the broker is still dropped", "OLD" not in pos, str(list(pos)))
+    check("exit pass: a position with no timestamp keeps the old behaviour (dropped when gone)", "NOTS" not in pos)
+    rel = [json.loads(x) for x in sq.FLAGS_PATH().read_text().strip().splitlines() if '"released"' in x]
+    check("exit pass: only the old ones were logged as released", sorted(r["symbol"] for r in rel) == ["NOTS", "OLD"], str(rel))
+    os.environ["SCOUTTIQ_FILL_GRACE_SEC"] = "10"
+    sq._RUN["last_live_check"] = 0.0
+    os.environ["SCOUTTIQ_HARD_STOP_PCT"] = "1"
+    asyncio.run(sq._exit_pass("2026-12-14", at, ["2026-12-14", "2026-12-15"]))
+    os.environ.pop("SCOUTTIQ_HARD_STOP_PCT", None)
+    os.environ.pop("SCOUTTIQ_FILL_GRACE_SEC", None)
+    check("exit pass: SCOUTTIQ_FILL_GRACE_SEC=10 -> the 45-second-old one is dropped", "YNG" not in sq.load_state()["positions"])
+
+
 def sessions_for_need():
     return ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]
 
@@ -1589,7 +1639,7 @@ def run() -> int:
 
 
 def _run_all(sq) -> int:
-    for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_price, test_guard_and_flow, test_formula, test_artemis_feed, test_artemis_flow, test_artemis_intraday, test_artemis_scan, test_artemis_base, test_artemis_build, test_artemis_eod):
+    for fn in (test_rule, test_eps, test_rows, test_sec_parse, test_c3_spec, test_close_times, test_outcomes, test_regime, test_price, test_guard_and_flow, test_formula, test_artemis_feed, test_artemis_flow, test_artemis_intraday, test_artemis_scan, test_artemis_base, test_artemis_build, test_artemis_eod, test_exit_grace):
         try:
             fn(sq)
         except Exception as exc:
