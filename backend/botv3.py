@@ -1581,6 +1581,17 @@ class botV3:
                 # Nothing resting to widen — _protect_positions handles
                 # attaching one in the first place.
                 continue
+            # The resting stop carries its own width. A position with no open
+            # ledger entry has nowhere to remember a widening, so without this
+            # check it was cancelled and replaced on every pass (~25 s) forever.
+            _resting = 0.0
+            for o in trailing_orders:
+                try:
+                    _resting = max(_resting, float(o.get("trail_percent") or 0.0))
+                except Exception:
+                    pass
+            if _resting >= target_trail - 0.01:
+                continue
             for o in trailing_orders:
                 await _cancel_order_by_id(str(o.get("id", "")))
             await asyncio.sleep(1.0)
